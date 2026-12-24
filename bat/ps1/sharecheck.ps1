@@ -1,5 +1,5 @@
 ﻿# ============================================================
-# 网络共享检查 v8.0
+# 网络共享检查 v8.1
 # Windows PowerShell 5.1
 # 保存：UTF-8 with BOM
 # ============================================================
@@ -151,10 +151,54 @@ function Test-FirewallProfileMatch($RuleProfile, [string]$ActiveProfile) {
     return ($text -match ('(?i)(^|[\s,])' + [regex]::Escape($ActiveProfile) + '([\s,]|$)'))
 }
 
+function Test-FirewallValueUnrestricted($Value) {
+    $values = @($Value | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    if ($values.Count -eq 0) { return $true }
+    foreach ($v in $values) {
+        if ($v -notmatch '(?i)^(Any|\*)$') { return $false }
+    }
+    return $true
+}
+
+function Get-FirewallRuleScope($AddressFilter, $SecurityFilter) {
+    $reasons = @()
+
+    $remote = @($AddressFilter.RemoteAddress | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    if ($remote.Count -eq 0) { $remote = @('Any') }
+    $remoteGeneral = $false
+    foreach ($v in $remote) {
+        if ($v -match '(?i)^(Any|\*|LocalSubnet)$') { $remoteGeneral = $true; break }
+    }
+    if (-not $remoteGeneral) { $reasons += ('RemoteAddress=' + ($remote -join ' / ')) }
+
+    $local = @($AddressFilter.LocalAddress | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    if ($local.Count -eq 0) { $local = @('Any') }
+    $localGeneral = $false
+    foreach ($v in $local) {
+        if ($v -match '(?i)^(Any|\*|LocalSubnet)$') { $localGeneral = $true; break }
+    }
+    if (-not $localGeneral) { $reasons += ('LocalAddress=' + ($local -join ' / ')) }
+
+    if (-not (Test-FirewallValueUnrestricted $SecurityFilter.LocalUser)) {
+        $reasons += ('LocalUser=' + ((@($SecurityFilter.LocalUser | ForEach-Object { [string]$_ }) -join ' / ')))
+    }
+    if (-not (Test-FirewallValueUnrestricted $SecurityFilter.RemoteUser)) {
+        $reasons += ('RemoteUser=' + ((@($SecurityFilter.RemoteUser | ForEach-Object { [string]$_ }) -join ' / ')))
+    }
+    if (-not (Test-FirewallValueUnrestricted $SecurityFilter.RemoteMachine)) {
+        $reasons += ('RemoteMachine=' + ((@($SecurityFilter.RemoteMachine | ForEach-Object { [string]$_ }) -join ' / ')))
+    }
+
+    return [pscustomobject]@{
+        IsScoped=($reasons.Count -gt 0)
+        Restrictions=($reasons -join '; ')
+    }
+}
+
 function Get-FirewallPortEvidence([string]$ActiveProfile, [int[]]$Ports) {
     $result = [ordered]@{
         Status='Unknown'; Message=''; ProfileEnabled=$null
-        Allow=@(); Block=@(); Partial=$false
+        Allow=@(); Block=@(); ScopedAllow=@(); ScopedBlock=@(); Partial=$false
     }
 
     if (-not $ActiveProfile) {
@@ -224,6 +268,8 @@ function Get-FirewallPortEvidence([string]$ActiveProfile, [int[]]$Ports) {
 
         $program = 'Any'
         $service = 'Any'
+        $af = $null
+        $sf = $null
         try {
             $af = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
             if ($af.Program) { $program = [string]$af.Program }
@@ -232,6 +278,11 @@ function Get-FirewallPortEvidence([string]$ActiveProfile, [int[]]$Ports) {
             $sf = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
             if ($sf.Service) { $service = [string]$sf.Service }
         } catch { $result.Partial = $true }
+
+        # 打包应用规则可能把 LocalPort 和 Program 都写成 Any，
+        # 但 Package / PackageFamilyName / PolicyAppId 表明它们只服务某个应用。
+        $packageMarkers = @(@($af.Package, $rule.PackageFamilyName, $rule.PolicyAppId) | Where-Object { [string]$_ })
+        if ($packageMarkers.Count -gt 0) { continue }
 
         # LocalPort=Any 的规则非常多，绝大多数只针对某个应用。
         # 只有 LanmanServer，或不限程序/对内核 SMB 生效的规则才与文件共享有关。
@@ -243,6 +294,16 @@ function Get-FirewallPortEvidence([string]$ActiveProfile, [int[]]$Ports) {
         if ($portAny -and $service -notmatch '(?i)^LanmanServer$' -and -not ($programAny -or $programSystem)) { continue }
         if ($matchedPorts.Count -eq 0) { $matchedPorts = @($Ports) }
 
+        try {
+            $addressFilter = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+            $securityFilter = Get-NetFirewallSecurityFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+        }
+        catch {
+            $result.Partial = $true
+            continue
+        }
+        $scope = Get-FirewallRuleScope $addressFilter $securityFilter
+
         $item = [pscustomobject]@{
             Name=[string]$rule.DisplayName
             Profile=[string]$rule.Profile
@@ -251,24 +312,43 @@ function Get-FirewallPortEvidence([string]$ActiveProfile, [int[]]$Ports) {
             Protocol=$protocol
             Program=$program
             Service=$service
+            Restrictions=$scope.Restrictions
         }
-        if ($action -eq 'Allow') { $result.Allow += $item }
+        if ($scope.IsScoped) {
+            if ($action -eq 'Allow') { $result.ScopedAllow += $item }
+            else { $result.ScopedBlock += $item }
+        }
+        elseif ($action -eq 'Allow') { $result.Allow += $item }
         else { $result.Block += $item }
     }
 
     $result.Allow = @($result.Allow | Sort-Object Name -Unique)
     $result.Block = @($result.Block | Sort-Object Name -Unique)
+    $result.ScopedAllow = @($result.ScopedAllow | Sort-Object Name -Unique)
+    $result.ScopedBlock = @($result.ScopedBlock | Sort-Object Name -Unique)
+    $scopedCount = $result.ScopedAllow.Count + $result.ScopedBlock.Count
     if ($result.Partial) {
         $result.Status = 'Unknown'
-        $result.Message = '部分规则的端口/程序/服务过滤器无法读取，结论不完整'
+        $result.Message = '部分规则的端口、程序、服务、地址或用户过滤器无法读取，结论不完整'
     }
     elseif ($result.Block.Count -gt 0) {
-        $result.Status = 'Conflict'
-        $result.Message = '同时找到当前配置文件的入站允许和阻止规则，需结合实际命中顺序'
+        if ($result.Allow.Count -gt 0) {
+            $result.Status = 'Conflict'
+            $result.Message = '同时找到一般适用的入站允许和阻止规则，需结合实际命中顺序'
+        }
+        else {
+            $result.Status = 'Blocked'
+            $result.Message = '找到一般适用的入站阻止规则，没有找到可抵消它的一般允许规则'
+        }
     }
     elseif ($result.Allow.Count -gt 0) {
         $result.Status = 'Allowed'
-        $result.Message = '找到精确匹配端口、协议和当前配置文件的入站允许规则'
+        $result.Message = '找到精确匹配端口、协议和当前配置文件的一般入站允许规则'
+        if ($scopedCount -gt 0) { $result.Message += "；另有 $scopedCount 条限定范围的规则未计入全局结论" }
+    }
+    elseif ($result.ScopedAllow.Count -gt 0) {
+        $result.Status = 'NoGeneralAllow'
+        $result.Message = '只找到限定来源、用户或本机地址的允许规则；不能据此判断当前局域网普遍可访问'
     }
     else {
         $result.Status = 'NoAllow'
@@ -867,7 +947,7 @@ if (-not $smbSelfTest -or -not $smbSelfTest.Success) { $smbReadyLocal = $false }
 # ------------------------------------------------------------
 # 主页
 # ------------------------------------------------------------
-Show-Title '网络共享检查 v8.0'
+Show-Title '网络共享检查 v8.1'
 Show-Section '电脑'
 Write-Host "电脑名：$env:COMPUTERNAME"
 Write-Host "当前用户：$env:USERDOMAIN\$env:USERNAME"
@@ -922,9 +1002,14 @@ elseif ($smb445Listening) { Show-OK '3. 监听端口：发现非回环 TCP 445 �
 else { Show-Warn '3. 监听端口：没有发现可用的 TCP 445 监听' }
 
 if (-not $smbFirewall) { Show-Unknown '4. 防火墙：无法判断' }
-elseif ($smbFirewall.Status -eq 'Allowed') { Show-OK ('4. 防火墙：' + $smbFirewall.Message) }
+elseif ($smbFirewall.Status -eq 'Allowed') {
+    Show-OK ('4. 防火墙：' + $smbFirewall.Message)
+    if ($smbFirewall.ScopedBlock.Count) { Show-Warn ("   另有 {0} 条限定用户、来源或本机地址的阻止规则，未计入全局冲突；详见专业信息" -f $smbFirewall.ScopedBlock.Count) }
+}
 elseif ($smbFirewall.Status -eq 'Disabled') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
 elseif ($smbFirewall.Status -eq 'Conflict') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
+elseif ($smbFirewall.Status -eq 'Blocked') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
+elseif ($smbFirewall.Status -eq 'NoGeneralAllow') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
 elseif ($smbFirewall.Status -eq 'NoAllow') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
 else { Show-Unknown ('4. 防火墙：' + $smbFirewall.Message) }
 
@@ -1272,14 +1357,22 @@ else {
     Write-Host ("当前网络类型：{0}" -f $primaryProfileName)
     Write-Host ("结果：{0}" -f $smbFirewall.Message)
     if ($smbFirewall.Allow.Count) {
-        Write-Host '入站 Allow：' -ForegroundColor Yellow
+        Write-Host '一般适用的入站 Allow：' -ForegroundColor Yellow
         $smbFirewall.Allow | Select-Object Name,Profile,Ports,Protocol,Program,Service | Format-Table -AutoSize | Out-Host
     }
     if ($smbFirewall.Block.Count) {
-        Write-Host '入站 Block：' -ForegroundColor Yellow
+        Write-Host '一般适用的入站 Block：' -ForegroundColor Yellow
         $smbFirewall.Block | Select-Object Name,Profile,Ports,Protocol,Program,Service | Format-Table -AutoSize | Out-Host
     }
-    Show-Info '只匹配已启用、入站、TCP 139/445、当前网络配置文件的规则；不再把 ICMP、LLMNR 或打印后台处理程序规则算作 SMB 文件访问。'
+    if ($smbFirewall.ScopedAllow.Count) {
+        Write-Host '限定范围的入站 Allow（不计入全局就绪结论）：' -ForegroundColor Yellow
+        $smbFirewall.ScopedAllow | Select-Object Name,Profile,Ports,Protocol,Program,Service,Restrictions | Format-List | Out-Host
+    }
+    if ($smbFirewall.ScopedBlock.Count) {
+        Write-Host '限定范围的入站 Block（不计入全局冲突结论）：' -ForegroundColor Yellow
+        $smbFirewall.ScopedBlock | Select-Object Name,Profile,Ports,Protocol,Program,Service,Restrictions | Format-List | Out-Host
+    }
+    Show-Info '已排除应用包规则；一般规则要求端口、协议、程序和服务匹配，且本地/远程地址、用户及远程计算机均不受限。限定规则另行显示，不冒充对当前局域网所有连接生效。'
 }
 
 # ============================================================
