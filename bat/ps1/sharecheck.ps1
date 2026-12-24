@@ -1,10 +1,18 @@
 ﻿# ============================================================
-# 网络共享检查 v7.2
+# 网络共享检查 v8.0
 # Windows PowerShell 5.1
 # 保存：UTF-8 with BOM
 # ============================================================
 
-$ErrorActionPreference = 'SilentlyContinue'
+param(
+    [switch]$NoPause
+)
+
+# 不用全局 SilentlyContinue：空结果也可能是查询失败。
+# 各探测点显式使用 try/catch，并把失败显示为“未知”。
+$ErrorActionPreference = 'Continue'
+$script:ProbeMessages = @()
+$script:SyncthingApiKey = $null
 
 function Show-Title([string]$t) {
     Write-Host ''
@@ -20,18 +28,44 @@ function Show-OK([string]$t) { Write-Host ("[+] {0}" -f $t) -ForegroundColor Gre
 function Show-Info([string]$t) { Write-Host ("[i] {0}" -f $t) -ForegroundColor Cyan }
 function Show-Warn([string]$t) { Write-Host ("[!] {0}" -f $t) -ForegroundColor Yellow }
 function Show-Bad([string]$t) { Write-Host ("[-] {0}" -f $t) -ForegroundColor Red }
+function Show-Unknown([string]$t) { Write-Host ("[?] {0}" -f $t) -ForegroundColor DarkYellow }
+
+function Get-ErrorText($ErrorRecord) {
+    $text = ''
+    if ($ErrorRecord -and $ErrorRecord.Exception) { $text = [string]$ErrorRecord.Exception.Message }
+    if (-not $text) { $text = [string]$ErrorRecord }
+    if ($script:SyncthingApiKey) {
+        $text = $text.Replace([string]$script:SyncthingApiKey, '***')
+    }
+    return (($text -split "`r?`n")[0])
+}
+
+function Add-ProbeMessage([string]$Text) {
+    if ($script:ProbeMessages -notcontains $Text) { $script:ProbeMessages += $Text }
+}
 
 function Test-IsLoopback([string]$a) {
-    return ($a -eq '127.0.0.1' -or $a -eq '::1')
+    return ($a -match '^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$' -or $a -eq '::1')
+}
+function Test-IsWildcardAddress([string]$a) {
+    return ($a -eq '0.0.0.0' -or $a -eq '::')
 }
 function Test-IsLanAddress([string]$a) {
     return (
-        $a -eq '0.0.0.0' -or $a -eq '::' -or
+        (Test-IsWildcardAddress $a) -or
         $a -match '^10\.' -or
         $a -match '^192\.168\.' -or
         $a -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.' -or
-        $a -match '^fe80:'
+        $a -match '^(?i)(fc|fd|fe80:)'
     )
+}
+function Test-IsPrivateIPv4([string]$a) {
+    return ($a -match '^10\.' -or $a -match '^192\.168\.' -or $a -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.')
+}
+function Get-BindScope([string]$a) {
+    if (Test-IsLoopback $a) { return '仅本机' }
+    if (Test-IsWildcardAddress $a) { return '所有接口' }
+    return '指定接口'
 }
 function Test-TcpSelfConnection([string]$HostName,[int]$Port,[int]$TimeoutMs=700) {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -43,10 +77,218 @@ function Test-TcpSelfConnection([string]$HostName,[int]$Port,[int]$TimeoutMs=700
     finally { try { $c.Close() } catch {} }
 }
 
+function Convert-FileSystemRightsToText($Rights) {
+    try {
+        $signed = [int][long]$Rights
+        $value = [BitConverter]::ToUInt32([BitConverter]::GetBytes($signed), 0)
+    }
+    catch {
+        return [string]$Rights
+    }
+
+    $map = @(
+        @{B=[uint32]0x80000000L; T='GenericRead'},
+        @{B=[uint32]0x40000000; T='GenericWrite'},
+        @{B=[uint32]0x20000000; T='GenericExecute'},
+        @{B=[uint32]0x10000000; T='GenericAll'},
+        @{B=[uint32]0x02000000; T='MaximumAllowed'},
+        @{B=[uint32]0x01000000; T='AccessSystemSecurity'},
+        @{B=[uint32]0x00100000; T='Synchronize'},
+        @{B=[uint32]0x00080000; T='TakeOwnership'},
+        @{B=[uint32]0x00040000; T='ChangePermissions'},
+        @{B=[uint32]0x00020000; T='ReadPermissions'},
+        @{B=[uint32]0x00010000; T='Delete'},
+        @{B=[uint32]0x00000100; T='WriteAttributes'},
+        @{B=[uint32]0x00000080; T='ReadAttributes'},
+        @{B=[uint32]0x00000040; T='DeleteSubdirectoriesAndFiles'},
+        @{B=[uint32]0x00000020; T='ExecuteFile/Traverse'},
+        @{B=[uint32]0x00000010; T='WriteExtendedAttributes'},
+        @{B=[uint32]0x00000008; T='ReadExtendedAttributes'},
+        @{B=[uint32]0x00000004; T='AppendData/CreateDirectories'},
+        @{B=[uint32]0x00000002; T='WriteData/CreateFiles'},
+        @{B=[uint32]0x00000001; T='ReadData/ListDirectory'}
+    )
+
+    $names = @()
+    foreach ($item in $map) {
+        if (($value -band $item.B) -ne 0) { $names += $item.T }
+    }
+    if ($names.Count) { return ($names -join ', ') }
+    return 'None'
+}
+
+function Get-SharePermissionView([string]$Name) {
+    $view = [ordered]@{Status='Unknown'; Message=''; Rows=@(); Ceiling='未知'; HasDeny=$false}
+    try {
+        $rows = @(Get-SmbShareAccess -Name $Name -ErrorAction Stop)
+        $view.Rows = $rows
+        $view.Status = 'OK'
+        $view.HasDeny = (@($rows | Where-Object { $_.AccessControlType -eq 'Deny' }).Count -gt 0)
+        $allow = @($rows | Where-Object { $_.AccessControlType -eq 'Allow' })
+        if ($view.HasDeny) {
+            $view.Ceiling = '存在拒绝项；未计算具体身份的最终权限'
+        }
+        elseif (@($allow | Where-Object { [string]$_.AccessRight -match '^(Change|Full)$' }).Count -gt 0) {
+            $view.Ceiling = '共享层允许修改；NTFS 与登录身份仍会继续限制'
+        }
+        elseif (@($allow | Where-Object { [string]$_.AccessRight -eq 'Read' }).Count -gt 0) {
+            $view.Ceiling = '共享层只读上限；NTFS 的写入权限不能越过共享层'
+        }
+        elseif ($allow.Count -eq 0) {
+            $view.Ceiling = '没有找到共享层 Allow 项'
+        }
+    }
+    catch {
+        $view.Message = Get-ErrorText $_
+    }
+    return [pscustomobject]$view
+}
+
+function Test-FirewallProfileMatch($RuleProfile, [string]$ActiveProfile) {
+    if (-not $ActiveProfile) { return $false }
+    $text = [string]$RuleProfile
+    if ($text -match '(?i)(^|[\s,])Any([\s,]|$)') { return $true }
+    return ($text -match ('(?i)(^|[\s,])' + [regex]::Escape($ActiveProfile) + '([\s,]|$)'))
+}
+
+function Get-FirewallPortEvidence([string]$ActiveProfile, [int[]]$Ports) {
+    $result = [ordered]@{
+        Status='Unknown'; Message=''; ProfileEnabled=$null
+        Allow=@(); Block=@(); Partial=$false
+    }
+
+    if (-not $ActiveProfile) {
+        $result.Message = '没有取得当前网络配置文件'
+        return [pscustomobject]$result
+    }
+
+    try {
+        $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
+        $active = $profiles | Where-Object { [string]$_.Name -eq $ActiveProfile } | Select-Object -First 1
+        if (-not $active) {
+            $result.Message = "ActiveStore 中没有找到 $ActiveProfile 防火墙配置"
+            return [pscustomobject]$result
+        }
+        $result.ProfileEnabled = [bool]$active.Enabled
+        if (-not $active.Enabled) {
+            $result.Status = 'Disabled'
+            $result.Message = "$ActiveProfile 防火墙配置未启用"
+            return [pscustomobject]$result
+        }
+    }
+    catch {
+        $result.Message = '无法读取防火墙配置：' + (Get-ErrorText $_)
+        return [pscustomobject]$result
+    }
+
+    try {
+        $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -ErrorAction Stop)
+    }
+    catch {
+        $result.Message = '无法读取入站规则：' + (Get-ErrorText $_)
+        return [pscustomobject]$result
+    }
+
+    foreach ($rule in $rules) {
+        $action = [string]$rule.Action
+        if ($action -notin @('Allow','Block')) { continue }
+        if (-not (Test-FirewallProfileMatch $rule.Profile $ActiveProfile)) { continue }
+
+        try {
+            $pf = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+        }
+        catch {
+            $result.Partial = $true
+            continue
+        }
+
+        $protocol = [string]$pf.Protocol
+        if ($protocol -notmatch '(?i)^(TCP|6|Any)$') { continue }
+        $localPorts = @($pf.LocalPort | ForEach-Object { [string]$_ })
+        $matchedPorts = @()
+        $portAny = $false
+        foreach ($wanted in $Ports) {
+            foreach ($lp in $localPorts) {
+                if ($lp -match '(?i)^(Any|\*)$') { $portAny = $true; continue }
+                if ($lp -eq [string]$wanted -or $lp -eq ("$wanted-$wanted")) {
+                    if ($matchedPorts -notcontains $wanted) { $matchedPorts += $wanted }
+                }
+                elseif ($lp -match '^(\d+)-(\d+)$') {
+                    if ([int]$wanted -ge [int]$matches[1] -and [int]$wanted -le [int]$matches[2]) {
+                        if ($matchedPorts -notcontains $wanted) { $matchedPorts += $wanted }
+                    }
+                }
+            }
+        }
+        if ($matchedPorts.Count -eq 0 -and -not $portAny) { continue }
+
+        $program = 'Any'
+        $service = 'Any'
+        try {
+            $af = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+            if ($af.Program) { $program = [string]$af.Program }
+        } catch { $result.Partial = $true }
+        try {
+            $sf = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+            if ($sf.Service) { $service = [string]$sf.Service }
+        } catch { $result.Partial = $true }
+
+        # LocalPort=Any 的规则非常多，绝大多数只针对某个应用。
+        # 只有 LanmanServer，或不限程序/对内核 SMB 生效的规则才与文件共享有关。
+        $serviceRelevant = ($service -match '(?i)^(Any|LanmanServer)$')
+        if (-not $serviceRelevant) { continue }
+        $programAny = ($program -match '(?i)^(Any|\*)$')
+        $programSystem = ($program -match '(?i)(^|\\)(System|ntoskrnl\.exe)$')
+        if ($service -notmatch '(?i)^LanmanServer$' -and -not ($programAny -or $programSystem)) { continue }
+        if ($portAny -and $service -notmatch '(?i)^LanmanServer$' -and -not ($programAny -or $programSystem)) { continue }
+        if ($matchedPorts.Count -eq 0) { $matchedPorts = @($Ports) }
+
+        $item = [pscustomobject]@{
+            Name=[string]$rule.DisplayName
+            Profile=[string]$rule.Profile
+            Action=$action
+            Ports=($matchedPorts -join ', ')
+            Protocol=$protocol
+            Program=$program
+            Service=$service
+        }
+        if ($action -eq 'Allow') { $result.Allow += $item }
+        else { $result.Block += $item }
+    }
+
+    $result.Allow = @($result.Allow | Sort-Object Name -Unique)
+    $result.Block = @($result.Block | Sort-Object Name -Unique)
+    if ($result.Partial) {
+        $result.Status = 'Unknown'
+        $result.Message = '部分规则的端口/程序/服务过滤器无法读取，结论不完整'
+    }
+    elseif ($result.Block.Count -gt 0) {
+        $result.Status = 'Conflict'
+        $result.Message = '同时找到当前配置文件的入站允许和阻止规则，需结合实际命中顺序'
+    }
+    elseif ($result.Allow.Count -gt 0) {
+        $result.Status = 'Allowed'
+        $result.Message = '找到精确匹配端口、协议和当前配置文件的入站允许规则'
+    }
+    else {
+        $result.Status = 'NoAllow'
+        $result.Message = '没有找到精确匹配的已启用入站允许规则'
+    }
+    return [pscustomobject]$result
+}
+
 # ------------------------------------------------------------
 # 全部进程：必须在 aria2/qB 配置解析之前建立
 # ------------------------------------------------------------
-$allProcesses = @(Get-CimInstance Win32_Process)
+$allProcessesOk = $true
+try {
+    $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+}
+catch {
+    $allProcessesOk = $false
+    $allProcesses = @()
+    Add-ProbeMessage ('进程查询失败：' + (Get-ErrorText $_))
+}
 
 # ------------------------------------------------------------
 # 程序分类规则
@@ -90,6 +332,7 @@ $rules = @(
     @{C='网页 / API';N='PHP Web 服务';P='网页 / API';S='高';NR='^php\.exe$|^php-cgi\.exe$';PR='';TR='\s-S\s'},
 
     @{C='远程控制';N='远程控制软件';P='远程桌面 / 远程控制';S='高';NR='rustdesk|anydesk|teamviewer|todesk|sunlogin|parsec';PR='';TR='向日葵'},
+    @{C='远程控制';N='Sunshine / Moonlight';P='远程串流';S='高';NR='^sunshine\.exe$';PR='';TR=''},
 
     @{C='云同步';N='OneDrive';P='云端同步';S='高';NR='^onedrive\.exe$|^onedrive\.sync\.service\.exe$|^filesynchelper\.exe$|^filecoauth\.exe$';PR='\\microsoft onedrive\\';TR=''},
     @{C='云同步';N='其他云同步';P='云端同步';S='高';NR='dropbox|nextcloud|googledrive';PR='';TR=''}
@@ -124,8 +367,24 @@ function Get-AppRule([string]$Name,[string]$Path,[string]$CommandLine) {
 # ------------------------------------------------------------
 # TCP / UDP
 # ------------------------------------------------------------
-$tcpListeners = @(Get-NetTCPConnection -State Listen)
-$allUdp = @(Get-NetUDPEndpoint)
+$tcpProbeOk = $true
+try {
+    $tcpListeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop)
+}
+catch {
+    $tcpProbeOk = $false
+    $tcpListeners = @()
+    Add-ProbeMessage ('TCP 监听查询失败：' + (Get-ErrorText $_))
+}
+$udpProbeOk = $true
+try {
+    $allUdp = @(Get-NetUDPEndpoint -ErrorAction Stop)
+}
+catch {
+    $udpProbeOk = $false
+    $allUdp = @()
+    Add-ProbeMessage ('UDP 监听查询失败：' + (Get-ErrorText $_))
+}
 
 $tcpByPid = @{}
 foreach ($x in $tcpListeners) {
@@ -275,13 +534,12 @@ foreach ($proc in $allProcesses) {
     if (-not $rule) { continue }
     $key = "$($rule.Category)|$($rule.Name)"
     if (-not $appMap.ContainsKey($key)) {
-        $appMap[$key] = [ordered]@{Category=$rule.Category;Name=$rule.Name;Purpose=$rule.Purpose;Score=$rule.Score;PIDs=(New-Object System.Collections.ArrayList);Paths=(New-Object System.Collections.ArrayList);Commands=(New-Object System.Collections.ArrayList);LANTCP=(New-Object System.Collections.ArrayList);LocalTCP=(New-Object System.Collections.ArrayList);UDP=(New-Object System.Collections.ArrayList)}
+        $appMap[$key] = [ordered]@{Category=$rule.Category;Name=$rule.Name;Purpose=$rule.Purpose;Score=$rule.Score;PIDs=(New-Object System.Collections.ArrayList);Paths=(New-Object System.Collections.ArrayList);LANTCP=(New-Object System.Collections.ArrayList);LocalTCP=(New-Object System.Collections.ArrayList);UDP=(New-Object System.Collections.ArrayList)}
     }
     $app = $appMap[$key]
     $pidValue = [int]$proc.ProcessId
     if (-not $app.PIDs.Contains($pidValue)) { [void]$app.PIDs.Add($pidValue) }
     if ($proc.ExecutablePath -and -not $app.Paths.Contains([string]$proc.ExecutablePath)) { [void]$app.Paths.Add([string]$proc.ExecutablePath) }
-    if ($proc.CommandLine -and -not $app.Commands.Contains([string]$proc.CommandLine)) { [void]$app.Commands.Add([string]$proc.CommandLine) }
     if ($tcpByPid.ContainsKey($pidValue)) {
         foreach ($c in $tcpByPid[$pidValue]) {
             $addr=[string]$c.LocalAddress; $port=[int]$c.LocalPort
@@ -303,372 +561,750 @@ $syncthingApps=@($apps|Where-Object{$_.Name -eq 'Syncthing'})
 $localSendApps=@($apps|Where-Object{$_.Name -eq 'LocalSend'})
 
 # ------------------------------------------------------------
-# 网络 / SMB / 服务
+# 网络：按默认路由选择当前接口
 # ------------------------------------------------------------
-$privateIPs=@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
-    $_.IPAddress -notmatch '^127\.' -and $_.IPAddress -notmatch '^169\.254\.' -and $_.AddressState -eq 'Preferred' -and ($_.IPAddress -match '^10\.' -or $_.IPAddress -match '^192\.168\.' -or $_.IPAddress -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.')
+$routeProbeOk = $true
+try {
+    $defaultRoutes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop)
+    $primaryRoute = $defaultRoutes | Sort-Object @{Expression={([int]$_.RouteMetric + [int]$_.InterfaceMetric)}},InterfaceIndex | Select-Object -First 1
+}
+catch {
+    $routeProbeOk = $false
+    $primaryRoute = $null
+    Add-ProbeMessage ('默认路由查询失败：' + (Get-ErrorText $_))
+}
+
+$primaryIfIndex = if ($primaryRoute) { [int]$primaryRoute.InterfaceIndex } else { $null }
+
+try { $allIPv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop) }
+catch { $allIPv4 = @(); Add-ProbeMessage ('IPv4 地址查询失败：' + (Get-ErrorText $_)) }
+try { $allIPv6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction Stop) }
+catch { $allIPv6 = @(); Add-ProbeMessage ('IPv6 地址查询失败：' + (Get-ErrorText $_)) }
+
+$privateIPv4 = @($allIPv4 | Where-Object {
+    $_.AddressState -eq 'Preferred' -and
+    $_.IPAddress -notmatch '^127\.' -and
+    $_.IPAddress -notmatch '^169\.254\.' -and
+    (Test-IsPrivateIPv4 ([string]$_.IPAddress))
 })
-$wifiItem=$privateIPs|Where-Object{$_.InterfaceAlias -match 'WLAN|Wi-?Fi|无线'}|Select-Object -First 1
-$wifiIP=if($wifiItem){$wifiItem.IPAddress}elseif($privateIPs.Count){$privateIPs[0].IPAddress}else{$null}
-$wifiProfile=Get-NetConnectionProfile|Where-Object{$_.InterfaceAlias -match 'WLAN|Wi-?Fi|无线'}|Select-Object -First 1
 
-$allShares=@(Get-SmbShare)
-$normalShares=@($allShares|Where-Object{([string]$_.Name) -notmatch '\$$'})
-$hiddenShares=@($allShares|Where-Object{([string]$_.Name) -match '\$$'})
-$printerShares=@($allShares|Where-Object{$_.ShareType -match 'Printer'})
+$primaryIPv4Item = $null
+if ($primaryIfIndex) {
+    $primaryIPv4Item = $privateIPv4 | Where-Object { [int]$_.InterfaceIndex -eq $primaryIfIndex } | Select-Object -First 1
+}
+if (-not $primaryIPv4Item -and $privateIPv4.Count) {
+    $primaryIPv4Item = $privateIPv4 | Select-Object -First 1
+    $primaryIfIndex = [int]$primaryIPv4Item.InterfaceIndex
+}
+$wifiIP = if ($primaryIPv4Item) { [string]$primaryIPv4Item.IPAddress } else { $null }
 
-$nfsShares=@(); if(Get-Command Get-NfsShare -ErrorAction SilentlyContinue){$nfsShares=@(Get-NfsShare)}
-$ftp=Get-Service ftpsvc -ErrorAction SilentlyContinue
-$sshd=Get-Service sshd -ErrorAction SilentlyContinue
-$iis=@(); if(Get-Command Get-WebSite -ErrorAction SilentlyContinue){$iis=@(Get-WebSite)}
-$webdav=$false; if(Get-Command Get-WebConfiguration -ErrorAction SilentlyContinue){foreach($m in @(Get-WebConfiguration -Filter '/system.webServer/modules/add')){if([string]$m.name -match 'WebDAV'){$webdav=$true;break}}}
-$ssdpsrv=Get-Service SSDPSRV -ErrorAction SilentlyContinue
-$upnp=Get-Service upnphost -ErrorAction SilentlyContinue
-$wmp=Get-Service WMPNetworkSvc -ErrorAction SilentlyContinue
-$upnpFound=(($ssdpsrv.Status -eq 'Running') -or ($upnp.Status -eq 'Running'))
-$mediaFound=(($apps|Where-Object{$_.Category -eq '媒体服务器' -and $_.LANTCP.Count -gt 0}).Count -gt 0)
-$dlnaFound=(($wmp.Status -eq 'Running') -or $mediaFound)
+$primaryIPv6 = @()
+if ($primaryIfIndex) {
+    $primaryIPv6 = @($allIPv6 | Where-Object {
+        [int]$_.InterfaceIndex -eq $primaryIfIndex -and
+        $_.AddressState -eq 'Preferred' -and
+        $_.IPAddress -notmatch '^(?i)(fe80:|ff)' -and
+        $_.IPAddress -ne '::1'
+    })
+}
+
+$connectionProfiles = @()
+$profileProbeOk = $true
+try { $connectionProfiles = @(Get-NetConnectionProfile -ErrorAction Stop) }
+catch {
+    $profileProbeOk = $false
+    Add-ProbeMessage ('网络配置文件查询失败：' + (Get-ErrorText $_))
+}
+$primaryProfile = $null
+if ($primaryIfIndex) {
+    $primaryProfile = $connectionProfiles | Where-Object { [int]$_.InterfaceIndex -eq $primaryIfIndex } | Select-Object -First 1
+}
+if (-not $primaryProfile -and $connectionProfiles.Count) {
+    $primaryProfile = $connectionProfiles | Where-Object { [string]$_.IPv4Connectivity -eq 'Internet' } | Select-Object -First 1
+}
+$primaryProfileName = if ($primaryProfile) { [string]$primaryProfile.NetworkCategory } else { $null }
 
 # ------------------------------------------------------------
-# 首页
+# Windows 服务、SMB、共享与基础文件服务
 # ------------------------------------------------------------
-Show-Title '网络共享检查'
+$allServicesOk = $true
+try { $allServices = @(Get-CimInstance Win32_Service -ErrorAction Stop) }
+catch {
+    $allServicesOk = $false
+    $allServices = @()
+    Add-ProbeMessage ('Windows 服务查询失败：' + (Get-ErrorText $_))
+}
+$serviceIndex = @{}
+foreach ($svc in $allServices) { $serviceIndex[[string]$svc.Name] = $svc }
+
+function Get-WindowsServiceView([string]$Name) {
+    if (-not $allServicesOk) { return [pscustomobject]@{Found=$null;State='Unknown';StartMode='';Message='服务查询失败'} }
+    if (-not $serviceIndex.ContainsKey($Name)) { return [pscustomobject]@{Found=$false;State='Absent';StartMode='';Message='查询成功，未安装该服务'} }
+    $s = $serviceIndex[$Name]
+    return [pscustomobject]@{Found=$true;State=[string]$s.State;StartMode=[string]$s.StartMode;Message=''}
+}
+
+$lanmanServer = Get-WindowsServiceView 'LanmanServer'
+$lanmanWorkstation = Get-WindowsServiceView 'LanmanWorkstation'
+$ftpService = Get-WindowsServiceView 'ftpsvc'
+$sshService = Get-WindowsServiceView 'sshd'
+$ssdpService = Get-WindowsServiceView 'SSDPSRV'
+$upnpService = Get-WindowsServiceView 'upnphost'
+$wmpService = Get-WindowsServiceView 'WMPNetworkSvc'
+
+$smbSharesOk = $true
+try { $allShares = @(Get-SmbShare -ErrorAction Stop) }
+catch {
+    $smbSharesOk = $false
+    $allShares = @()
+    Add-ProbeMessage ('SMB 共享查询失败：' + (Get-ErrorText $_))
+}
+$normalShares = @($allShares | Where-Object { ([string]$_.Name) -notmatch '\$$' -and [string]$_.ShareType -notmatch 'Printer' })
+$hiddenShares = @($allShares | Where-Object { ([string]$_.Name) -match '\$$' })
+$printerShares = @($allShares | Where-Object { [string]$_.ShareType -match 'Printer' })
+
+$smbConfigOk = $true
+try { $smbCfg = Get-SmbServerConfiguration -ErrorAction Stop }
+catch {
+    $smbConfigOk = $false
+    $smbCfg = $null
+    Add-ProbeMessage ('SMB 服务器配置查询失败：' + (Get-ErrorText $_))
+}
+
+$smbTcpListeners = @($tcpListeners | Where-Object { [int]$_.LocalPort -in 139,445 -and -not (Test-IsLoopback ([string]$_.LocalAddress)) })
+$smb445Listening = (@($smbTcpListeners | Where-Object { [int]$_.LocalPort -eq 445 }).Count -gt 0)
+$smbFirewall = $null
+if ($primaryProfileName -and $tcpProbeOk) {
+    $smbFirewall = Get-FirewallPortEvidence $primaryProfileName @(139,445)
+}
+else {
+    $smbFirewall = [pscustomobject]@{Status='Unknown';Message='当前网络配置文件或 TCP 监听未知，无法完成防火墙判定';ProfileEnabled=$null;Allow=@();Block=@();Partial=$false}
+}
+
+function Get-NtfsPermissionView([string]$Path) {
+    $view = [ordered]@{Status='Unknown';Message='';Rows=@()}
+    if (-not $Path) { $view.Message='路径为空'; return [pscustomobject]$view }
+    if (-not (Test-Path -LiteralPath $Path)) { $view.Message='路径不存在或当前无法访问'; return [pscustomobject]$view }
+    try {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $rows = @()
+        foreach ($ace in @($acl.Access)) {
+            $rows += [pscustomobject]@{
+                Identity=[string]$ace.IdentityReference
+                Type=[string]$ace.AccessControlType
+                Rights=(Convert-FileSystemRightsToText $ace.FileSystemRights)
+                Inherited=[bool]$ace.IsInherited
+            }
+        }
+        $view.Rows = $rows
+        $view.Status = 'OK'
+    }
+    catch { $view.Message = Get-ErrorText $_ }
+    return [pscustomobject]$view
+}
+
+$aclViews = @{}
+foreach ($s in $normalShares) {
+    $aclViews[[string]$s.Name] = [pscustomobject]@{
+        Share=(Get-SharePermissionView ([string]$s.Name))
+        Ntfs=(Get-NtfsPermissionView ([string]$s.Path))
+    }
+}
+
+$nfsProbeStatus = 'Unknown'
+$nfsShares = @()
+if (Get-Command Get-NfsShare -ErrorAction SilentlyContinue) {
+    try { $nfsShares = @(Get-NfsShare -ErrorAction Stop); $nfsProbeStatus = 'OK' }
+    catch { Add-ProbeMessage ('Windows NFS 共享查询失败：' + (Get-ErrorText $_)) }
+}
+
+$iisStatus = 'Unknown'
+$iis = @()
+$webdav = $null
+if (Get-Command Get-Website -ErrorAction SilentlyContinue) {
+    try { $iis = @(Get-Website -ErrorAction Stop); $iisStatus = 'OK' }
+    catch { Add-ProbeMessage ('IIS 站点查询失败：' + (Get-ErrorText $_)) }
+}
+if (Get-Command Get-WebConfiguration -ErrorAction SilentlyContinue) {
+    try {
+        $webdav = $false
+        foreach ($m in @(Get-WebConfiguration -Filter '/system.webServer/modules/add' -ErrorAction Stop)) {
+            if ([string]$m.name -match 'WebDAV') { $webdav = $true; break }
+        }
+    }
+    catch { Add-ProbeMessage ('IIS WebDAV 模块查询失败：' + (Get-ErrorText $_)); $webdav = $null }
+}
+
+# ------------------------------------------------------------
+# Syncthing：配置只描述“应该怎样”，REST 才描述“现在怎样”
+# ------------------------------------------------------------
+$syncConfig = Join-Path $env:LOCALAPPDATA 'Syncthing\config.xml'
+$syncConfigExists = $false
+$syncConfigStatus = 'NotChecked'
+$syncGuiAddress = $null
+$syncGuiTls = $false
+$syncFolders = @()
+if (Test-Path -LiteralPath $syncConfig) {
+    $syncConfigExists = $true
+    try {
+        [xml]$sx = Get-Content -LiteralPath $syncConfig -Encoding UTF8 -ErrorAction Stop
+        if ($sx.configuration.gui.address) { $syncGuiAddress = [string]$sx.configuration.gui.address }
+        if ([string]$sx.configuration.gui.tls -eq 'true') { $syncGuiTls = $true }
+        if ($sx.configuration.gui.apikey) {
+            $script:SyncthingApiKey = [string]$sx.configuration.gui.apikey
+        }
+        $syncFolders = @($sx.configuration.folder | Where-Object { $_ })
+        $syncConfigStatus = 'OK'
+    }
+    catch {
+        $syncConfigStatus = 'Error'
+        Add-ProbeMessage ('Syncthing 配置解析失败：' + (Get-ErrorText $_))
+    }
+}
+
+$syncProcessPresent = ($syncthingApps.Count -gt 0)
+$syncPorts = @(8384,22000,21027)
+$syncListenerSummary = @()
+foreach ($sp in $syncPorts) {
+    $tc = @($tcpListeners | Where-Object { [int]$_.LocalPort -eq $sp })
+    $uc = @($allUdp | Where-Object { [int]$_.LocalPort -eq $sp })
+    if ($tc.Count -or $uc.Count) {
+        $syncListenerSummary += [pscustomobject]@{Port=$sp;TCP=$tc;UDP=$uc}
+    }
+}
+
+$syncRestStatus = 'NotAttempted'
+$syncRestMessage = ''
+$syncSystemStatus = $null
+$syncConnectedDevices = $null
+$syncFolderRuntime = @{}
+function Invoke-SyncthingGet([string]$ApiPath) {
+    if (-not $script:SyncthingApiKey) { throw '配置中没有 API 密钥' }
+    return Invoke-RestMethod -Uri ($syncApiBase + $ApiPath) -Headers @{ 'X-API-Key' = $script:SyncthingApiKey } -TimeoutSec 2 -ErrorAction Stop
+}
+
+if ($syncConfigExists -and $syncConfigStatus -eq 'OK' -and $syncGuiAddress -and $script:SyncthingApiKey -and ($syncProcessPresent -or @($syncListenerSummary | Where-Object { $_.Port -eq 8384 }).Count -gt 0)) {
+    $apiHost = $syncGuiAddress.Trim()
+    if ($apiHost -like '0.0.0.0:*') { $apiHost = '127.0.0.1:' + $apiHost.Substring(8) }
+    elseif ($apiHost -match '^:(\d+)$') { $apiHost = '127.0.0.1:' + $matches[1] }
+    elseif ($apiHost -match '^\[::\]:') { $apiHost = '[::1]:' + $apiHost.Substring(5) }
+    $apiScheme = if ($syncGuiTls) { 'https' } else { 'http' }
+    $syncApiBase = $apiScheme + '://' + $apiHost
+    try {
+        $syncSystemStatus = Invoke-SyncthingGet '/rest/system/status'
+        $syncRestStatus = 'OK'
+        try {
+            $conn = Invoke-SyncthingGet '/rest/system/connections'
+            $syncConnectedDevices = @($conn.connections.PSObject.Properties | Where-Object { $_.Value.connected -eq $true }).Count
+        }
+        catch { $syncConnectedDevices = $null }
+        foreach ($sf in $syncFolders) {
+            $fid = [string]$sf.id
+            if (-not $fid) { continue }
+            try { $syncFolderRuntime[$fid] = Invoke-SyncthingGet ('/rest/db/status?folder=' + [uri]::EscapeDataString($fid)) }
+            catch { }
+        }
+    }
+    catch {
+        $syncRestStatus = 'Failed'
+        $syncRestMessage = Get-ErrorText $_
+    }
+}
+elseif ($syncProcessPresent -or $syncConfigExists) {
+    if (-not $script:SyncthingApiKey) { $syncRestMessage = '配置中没有 API 密钥，未调用 REST' }
+    elseif (-not $syncProcessPresent -and @($syncListenerSummary | Where-Object { $_.Port -eq 8384 }).Count -eq 0) { $syncRestMessage = '未发现进程或管理端口，未调用 REST' }
+}
+
+# ------------------------------------------------------------
+# 全部非回环 TCP 监听：暴露摘要从套接字生成
+# ------------------------------------------------------------
+$processByPid = @{}
+foreach ($proc in $allProcesses) { $processByPid[[int]$proc.ProcessId] = $proc }
+$pidToAppName = @{}
+foreach ($a in $apps) {
+    foreach ($ap in $a.PIDs) { $pidToAppName[[int]$ap] = [string]$a.Name }
+}
+
+$listenerMap = @{}
+foreach ($x in $tcpListeners) {
+    $addr = [string]$x.LocalAddress
+    if (Test-IsLoopback $addr) { continue }
+    $pidValue = [int]$x.OwningProcess
+    $portValue = [int]$x.LocalPort
+    $key = [string]$pidValue + '|' + [string]$portValue
+    if (-not $listenerMap.ContainsKey($key)) {
+        $pr = if ($processByPid.ContainsKey($pidValue)) { $processByPid[$pidValue] } else { $null }
+        $procName = if ($pr) { [string]$pr.Name } else { '未知进程' }
+        $owner = if ($pidToAppName.ContainsKey($pidValue)) { $pidToAppName[$pidValue] } else { $procName }
+        $desc = if ($portValue -in 139,445) { 'Windows SMB' } elseif ($portValue -eq 3389) { 'Windows 远程桌面（端口）' } elseif ($pidToAppName.ContainsKey($pidValue)) { $pidToAppName[$pidValue] } else { $procName + '（尚未识别）' }
+        $listenerMap[$key] = [ordered]@{PID=$pidValue;Port=$portValue;Owner=$owner;Process=$procName;Description=$desc;Bindings=(New-Object System.Collections.ArrayList);Scopes=(New-Object System.Collections.ArrayList)}
+    }
+    $row = $listenerMap[$key]
+    if (-not $row.Bindings.Contains($addr)) { [void]$row.Bindings.Add($addr) }
+    $scope = Get-BindScope $addr
+    if (-not $row.Scopes.Contains($scope)) { [void]$row.Scopes.Add($scope) }
+}
+$exposureRows = @($listenerMap.Values | Sort-Object Port,PID)
+$exposedPorts = @($exposureRows | ForEach-Object { [int]$_.Port } | Sort-Object -Unique)
+
+$smbServiceRunning = ($lanmanServer.Found -eq $true -and $lanmanServer.State -eq 'Running')
+$smbReadyLocal = (
+    $smbSharesOk -and $normalShares.Count -gt 0 -and
+    $smbServiceRunning -and
+    $tcpProbeOk -and $smb445Listening -and
+    $smbFirewall -and $smbFirewall.Status -eq 'Allowed'
+)
+
+$selfTestResults = @()
+if ($wifiIP -and $tcpProbeOk) {
+    foreach ($p in $exposedPorts | Sort-Object) {
+        $selfTestResults += [pscustomobject]@{Address=$wifiIP;Port=$p;Success=(Test-TcpSelfConnection $wifiIP ([int]$p))}
+    }
+}
+$smbSelfTest = $selfTestResults | Where-Object { $_.Port -eq 445 } | Select-Object -First 1
+if (-not $smbSelfTest -or -not $smbSelfTest.Success) { $smbReadyLocal = $false }
+
+# ------------------------------------------------------------
+# 主页
+# ------------------------------------------------------------
+Show-Title '网络共享检查 v8.0'
 Show-Section '电脑'
 Write-Host "电脑名：$env:COMPUTERNAME"
 Write-Host "当前用户：$env:USERDOMAIN\$env:USERNAME"
 
-Show-Section '网络'
-foreach($ip in $privateIPs){Write-Host ("  {0} : {1}" -f $ip.InterfaceAlias,$ip.IPAddress) -ForegroundColor Cyan}
-if($wifiProfile){Write-Host "当前网络：$($wifiProfile.Name)";Write-Host "网络类型：$($wifiProfile.NetworkCategory)"}
-if($wifiIP){Write-Host "手机优先连接：$wifiIP" -ForegroundColor Green}else{Show-Warn '没有发现局域网 IPv4'}
+Show-Section '当前网络（按默认路由选择）'
+if ($primaryRoute) {
+    $alias = $primaryRoute.InterfaceAlias
+    Write-Host ("默认路由接口：{0}（Index {1}，Metric {2}）" -f $alias,$primaryRoute.InterfaceIndex,([int]$primaryRoute.RouteMetric + [int]$primaryRoute.InterfaceMetric)) -ForegroundColor Cyan
+}
+elseif (-not $routeProbeOk) { Show-Unknown '默认路由查询失败，以下地址使用回退选择' }
+else { Show-Unknown '没有找到 IPv4 默认路由，以下地址使用回退选择' }
 
-Show-Section '文件共享 / 文件服务'
-if($normalShares.Count){Show-OK 'SMB：有共享文件夹'}else{Show-Bad 'SMB：没有发现普通共享文件夹'}
-if($nfsShares.Count){Show-OK 'NFS：有共享'}else{Write-Host 'NFS：没有发现' -ForegroundColor DarkGray}
-if($ftp.Status -eq 'Running'){Show-OK 'FTP：服务正在运行'}else{Write-Host 'FTP：没有发现' -ForegroundColor DarkGray}
-if($sshd.Status -eq 'Running'){Show-OK 'SFTP：OpenSSH 正在运行'}else{Write-Host 'SFTP：没有发现' -ForegroundColor DarkGray}
-if($webdav){Show-OK 'WebDAV：已确认'}else{Write-Host 'WebDAV：没有确认' -ForegroundColor DarkGray}
-if($dlnaFound){Show-OK 'DLNA：媒体共享可用'}elseif($upnpFound){Show-Warn 'DLNA：有 UPnP / SSDP，但未确认媒体共享'}else{Write-Host 'DLNA：没有发现' -ForegroundColor DarkGray}
-if($syncthingApps.Count){Show-OK 'Syncthing：文件同步'}else{Write-Host 'Syncthing：没有发现' -ForegroundColor DarkGray}
-if($localSendApps.Count){Show-OK 'LocalSend：局域网文件传输'}else{Write-Host 'LocalSend：没有发现' -ForegroundColor DarkGray}
+foreach ($ip in $privateIPv4) {
+    $mark = if ($primaryIPv4Item -and $ip.IPAddress -eq $primaryIPv4Item.IPAddress) { ' [当前]' } else { '' }
+    Write-Host ("  IPv4 {0} : {1}{2}" -f $ip.InterfaceAlias,$ip.IPAddress,$mark) -ForegroundColor Cyan
+}
+foreach ($ip in $primaryIPv6) { Write-Host ("  IPv6 {0} : {1}" -f $ip.InterfaceAlias,$ip.IPAddress) -ForegroundColor Cyan }
+if ($primaryProfile) {
+    Write-Host ("当前网络：{0}" -f $primaryProfile.Name)
+    Write-Host ("网络类型：{0}" -f $primaryProfile.NetworkCategory)
+}
+elseif (-not $profileProbeOk) { Show-Unknown '无法读取当前网络配置文件' }
+else { Show-Unknown '未找到与当前接口匹配的网络配置文件' }
+if ($wifiIP) { Write-Host ("当前 IPv4 候选：{0}（只是地址，尚未从手机验证）" -f $wifiIP) -ForegroundColor Yellow }
+else { Show-Unknown '没有发现可用的私有 IPv4 地址' }
 
-Show-Section '手机可访问服务'
-foreach($s in $normalShares){if($wifiIP){Write-Host ("  SMB：smb://{0}/{1}" -f $wifiIP,$s.Name) -ForegroundColor Green}}
-foreach($a in $syncthingApps){foreach($p in @($a.LANTCP|Sort-Object -Unique)){
-    if($p -eq 22000){Write-Host '  Syncthing 22000：文件同步（TCP/QUIC，按实际监听显示）' -ForegroundColor Cyan}
-}}
-foreach($a in $localSendApps){foreach($p in @($a.LANTCP|Sort-Object -Unique)){Write-Host ("  LocalSend TCP {0}：文件传输" -f $p) -ForegroundColor Cyan}}
-foreach($a in $apps){
-    if($a.Name -eq 'aria2'){
-        foreach($p in @($a.LANTCP|Sort-Object -Unique)){
-            $role='aria2 网络服务'
-            if($ariaInfo.RPCPort -eq $p){$role='JSON-RPC / XML-RPC'}elseif($ariaInfo.BTPort -eq $p){$role='BitTorrent'}elseif($ariaInfo.DHTPort -eq $p){$role='DHT'}
-            Write-Host ("  aria2 TCP {0}：{1}" -f $p,$role) -ForegroundColor Cyan
-        }
-    }
-    elseif($a.Name -eq 'qBittorrent'){
-        foreach($p in @($a.LANTCP|Sort-Object -Unique)){
-            $role=if($qbitInfo.WebUIPort -eq $p){'WebUI'}elseif($qbitInfo.TorrentPort -eq $p){'BT Peer'}else{'qBittorrent 网络服务'}
-            Write-Host ("  qBittorrent TCP {0}：{1}" -f $p,$role) -ForegroundColor Cyan
-        }
-    }
-    elseif($a.Category -eq '网络加速'){
-        foreach($p in @($a.LANTCP|Sort-Object -Unique)){Write-Host ("  {0} TCP {1}：网络加速，不是文件服务" -f $a.Name,$p) -ForegroundColor Yellow}
-    }
-}
+Show-Section '主要结论'
+if (-not $smbSharesOk) { Show-Unknown 'SMB 共享：查询失败，不能判断是否存在' }
+elseif ($normalShares.Count -eq 0) { Show-Info 'SMB 共享：没有发现普通共享文件夹' }
+elseif ($smbReadyLocal) { Show-OK 'SMB：本机服务端条件已就绪，等待另一台设备实际验证' }
+else { Show-Warn 'SMB：存在共享，但本机访问链有未完成或未通过的项目' }
 
-Show-Section '手机访问建议'
-foreach($s in $normalShares){if($wifiIP){Write-Host ("  SMB  [推荐] {0}" -f $s.Name) -ForegroundColor Green;Write-Host ("       smb://{0}/{1}  只读" -f $wifiIP,$s.Name) -ForegroundColor Gray}}
-if($localSendApps.Count){Write-Host '  LocalSend [推荐] 文件传输' -ForegroundColor Green;Write-Host '       适合临时发送/接收文件' -ForegroundColor Gray}
-if($syncthingApps.Count){Write-Host '  Syncthing [推荐] 文件同步' -ForegroundColor Green;Write-Host '       适合自动同步文件夹' -ForegroundColor Gray}
-$qbitLanPorts = @($apps | Where-Object { $_.Name -eq 'qBittorrent' } | ForEach-Object { $_.LANTCP } | Sort-Object -Unique)
-if($qbitInfo.WebUIPort -and ($qbitLanPorts -contains $qbitInfo.WebUIPort)) {
-    $qbitScheme = if($qbitInfo.Https -eq 'true'){'https'}else{'http'}
-    Write-Host ("  qBittorrent [推荐] WebUI {0}://{1}:{2}" -f $qbitScheme,$wifiIP,$qbitInfo.WebUIPort) -ForegroundColor Green
+if ($syncRestStatus -eq 'OK') {
+    $connText = if ($null -ne $syncConnectedDevices) { "，已连接设备 $syncConnectedDevices 个" } else { '，连接数未知' }
+    Show-OK ("Syncthing：REST 可达$connText")
 }
-elseif($qbitLanPorts.Count -gt 0) {
-    Write-Host '  qBittorrent [可用] BT Peer' -ForegroundColor Cyan
-    if($qbitInfo.WebUIPort) {
-        Write-Host ("       WebUI 端口 {0} 没有出现在局域网监听中" -f $qbitInfo.WebUIPort) -ForegroundColor DarkGray
-    }
-    else {
-        Write-Host '       没发现独立的 WebUI 局域网监听' -ForegroundColor DarkGray
-    }
-}
+elseif ($syncProcessPresent) { Show-Warn 'Syncthing：发现进程，但运行 API 未确认' }
+elseif ($syncConfigExists) { Show-Unknown 'Syncthing：已有配置，但未发现对应进程；不能称为正在运行' }
+else { Show-Info 'Syncthing：未发现配置或进程' }
 
-$ariaLanPorts = @($apps | Where-Object { $_.Name -eq 'aria2' } | ForEach-Object { $_.LANTCP } | Sort-Object -Unique)
-if($ariaInfo.RPCPort -and ($ariaLanPorts -contains $ariaInfo.RPCPort)) {
-    Write-Host ("  aria2 [注意] RPC TCP {0} 对局域网开放" -f $ariaInfo.RPCPort) -ForegroundColor Yellow
-    if($ariaInfo.HasSecret){Write-Host '       已检测到 RPC 认证参数' -ForegroundColor Gray}
-    else{Write-Host '       未检测到 rpc-secret，建议检查认证' -ForegroundColor Yellow}
-}
-elseif($ariaInfo.RPCPort) {
-    Write-Host ("  aria2 [本机] RPC TCP {0}，没有对局域网开放" -f $ariaInfo.RPCPort) -ForegroundColor Green
-}
+Show-Section 'SMB 访问链'
+if (-not $smbSharesOk) { Show-Unknown '1. 共享配置：查询失败' }
+elseif ($normalShares.Count) { Show-OK ("1. 共享配置：发现 {0} 个普通共享" -f $normalShares.Count) }
+else { Show-Info '1. 共享配置：没有普通共享' }
+
+if ($lanmanServer.Found -eq $null) { Show-Unknown '2. LanmanServer：服务状态未知' }
+elseif ($lanmanServer.State -eq 'Running') { Show-OK '2. LanmanServer：正在运行' }
+else { Show-Warn ("2. LanmanServer：{0}" -f $lanmanServer.State) }
+
+if (-not $tcpProbeOk) { Show-Unknown '3. 监听端口：TCP 查询失败' }
+elseif ($smb445Listening) { Show-OK '3. 监听端口：发现非回环 TCP 445 监听' }
+else { Show-Warn '3. 监听端口：没有发现可用的 TCP 445 监听' }
+
+if (-not $smbFirewall) { Show-Unknown '4. 防火墙：无法判断' }
+elseif ($smbFirewall.Status -eq 'Allowed') { Show-OK ('4. 防火墙：' + $smbFirewall.Message) }
+elseif ($smbFirewall.Status -eq 'Disabled') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
+elseif ($smbFirewall.Status -eq 'Conflict') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
+elseif ($smbFirewall.Status -eq 'NoAllow') { Show-Warn ('4. 防火墙：' + $smbFirewall.Message) }
+else { Show-Unknown ('4. 防火墙：' + $smbFirewall.Message) }
+
+if (-not $wifiIP) { Show-Unknown '5. 本机地址自测：没有候选地址' }
+elseif ($selfTestResults.Count -eq 0) { Show-Unknown '5. 本机地址自测：没有可测试的监听端口' }
 else {
-    Write-Host '  aria2 [可用] 下载 / 网络服务' -ForegroundColor Cyan
+    $p445 = $selfTestResults | Where-Object { $_.Port -eq 445 } | Select-Object -First 1
+    if ($p445 -and $p445.Success) { Show-OK ("5. 本机地址自测：{0}:445 连接成功" -f $wifiIP) }
+    elseif ($p445) { Show-Warn ("5. 本机地址自测：{0}:445 失败或超时" -f $wifiIP) }
+    else { Show-Info '5. 本机地址自测：没有测试到 445' }
 }
-foreach($a in $apps){if($a.Category -eq '网络加速'){Write-Host ("  {0} [非文件服务] 网络加速" -f $a.Name) -ForegroundColor Yellow}}
+Show-Unknown '6. 另一台设备验证：本脚本没有执行；路由器隔离、客户端和登录身份仍需实测'
+
+if ($normalShares.Count -and $wifiIP) {
+    Show-Section 'SMB 候选地址（尚未从手机验证）'
+    foreach ($s in $normalShares) { Write-Host ("  smb://{0}/{1}" -f $wifiIP,$s.Name) -ForegroundColor Yellow }
+    Show-Info '候选地址来自当前网络接口和共享名；登录账号、客户端兼容性和实际权限未验证。'
+}
 
 Show-Section '共享文件夹'
-foreach($s in $normalShares){
-    Write-Host ""
-    Write-Host ("共享：{0}" -f $s.Name) -ForegroundColor Cyan
-    Write-Host ("文件夹：{0}" -f $s.Path) -ForegroundColor Gray
-    $shareReadOnly=$true
-    foreach($x in @(Get-SmbShareAccess -Name $s.Name)){if($x.AccessControlType -eq 'Allow' -and $x.AccessRight -match 'Change|Full'){$shareReadOnly=$false}}
-    if($shareReadOnly){Write-Host '网络权限：只读' -ForegroundColor Green;Write-Host '读取：是' -ForegroundColor Green;Write-Host '写入：否' -ForegroundColor Red;Write-Host '删除：否' -ForegroundColor Red}
-    else{Write-Host '网络权限：共享层允许写入' -ForegroundColor Yellow;Write-Host '读取：是' -ForegroundColor Green;Write-Host '写入：可能' -ForegroundColor Yellow;Write-Host '删除：需继续看 NTFS' -ForegroundColor Yellow}
-    if($wifiIP){Write-Host ("手机地址：smb://{0}/{1}" -f $wifiIP,$s.Name) -ForegroundColor Green}
+if (-not $smbSharesOk) { Show-Unknown '共享查询失败，无法显示权限' }
+elseif ($normalShares.Count -eq 0) { Show-Info '没有普通共享文件夹' }
+else {
+    foreach ($s in $normalShares) {
+        $view = $aclViews[[string]$s.Name]
+        Write-Host ''
+        Write-Host ("共享：{0}" -f $s.Name) -ForegroundColor Cyan
+        Write-Host ("文件夹：{0}" -f $s.Path) -ForegroundColor Gray
+        if ($view.Share.Status -eq 'OK') {
+            Write-Host ("共享层上限：{0}" -f $view.Share.Ceiling)
+            foreach ($r in $view.Share.Rows) { Write-Host ("  {0}  {1}  {2}" -f $r.AccountName,$r.AccessControlType,$r.AccessRight) -ForegroundColor DarkGray }
+        }
+        else { Show-Unknown ('共享层权限查询失败：' + $view.Share.Message) }
+
+        if ($view.Ntfs.Status -eq 'OK') { Write-Host ("NTFS 项：{0} 条（详情见专业信息）" -f $view.Ntfs.Rows.Count) }
+        else { Show-Unknown ('NTFS 权限未读取：' + $view.Ntfs.Message) }
+        Write-Host '最终权限还取决于实际登录身份；本脚本不把简化计算冒充手机账号的有效权限。' -ForegroundColor DarkGray
+    }
 }
 
 Show-Section 'Syncthing'
-$syncConfig="$env:LOCALAPPDATA\Syncthing\config.xml"
-$guiAddress=$null
-if(Test-Path $syncConfig){
-    try{
-        [xml]$sx=Get-Content -LiteralPath $syncConfig -Encoding UTF8
-        if($sx.configuration.gui.address){$guiAddress=[string]$sx.configuration.gui.address}
-        Write-Host ("管理页面：http://{0}" -f $guiAddress) -ForegroundColor Cyan
-        Write-Host "配置文件：$syncConfig" -ForegroundColor Gray
-        foreach($f in @($sx.configuration.folder)){
-            if($f){
-                $mode=switch([string]$f.type){'sendonly'{'仅发送';break}'receiveonly'{'仅接收';break}default{'双向同步'}}
-                Write-Host ''
-                Write-Host "同步文件夹：" -ForegroundColor Gray
-                Write-Host ("名称：{0}" -f $f.label)
-                Write-Host ("位置：{0}" -f $f.path)
-                Write-Host ("方式：{0}" -f $mode)
-                if([string]$f.paused -eq 'true'){Show-Warn '状态：已暂停'}else{Show-OK '状态：运行中'}
-            }
+if (-not $syncConfigExists) { Show-Info '没有找到配置文件' }
+else {
+    Write-Host ("配置文件：{0}" -f $syncConfig) -ForegroundColor Gray
+    Write-Host ("配置解析：{0}" -f $syncConfigStatus)
+    if ($syncGuiAddress) { Write-Host ("管理页面配置：{0}" -f $syncGuiAddress) -ForegroundColor Cyan }
+    if ($syncProcessPresent) { Show-OK ("发现进程：PID {0}" -f ((@($syncthingApps)[0].PIDs | Sort-Object -Unique) -join ', ')) }
+    elseif ($allProcessesOk) { Show-Warn '未发现 Syncthing 进程；这只说明本次进程查询没有匹配到' }
+    else { Show-Unknown '进程查询失败' }
+    if ($syncListenerSummary.Count) {
+        foreach ($x in $syncListenerSummary) { Write-Host ("  TCP/UDP 端口 {0}：发现实际监听" -f $x.Port) -ForegroundColor Cyan }
+    }
+    else { Show-Info '8384 / 22000 / 21027：没有发现实际监听' }
+    if ($syncRestStatus -eq 'OK') { Show-OK 'REST API：可访问，运行状态已确认' }
+    elseif ($syncRestStatus -eq 'Failed') { Show-Warn ('REST API：访问失败 - ' + $syncRestMessage) }
+    else { Show-Info ('REST API：未调用 - ' + $syncRestMessage) }
+
+    foreach ($f in $syncFolders) {
+        $mode = switch ([string]$f.type) { 'sendonly' { '仅发送'; break } 'receiveonly' { '仅接收'; break } default { '双向同步' } }
+        Write-Host ''
+        Write-Host ("配置文件夹：{0}" -f $f.label)
+        Write-Host ("位置：{0}" -f $f.path)
+        Write-Host ("方式：{0}" -f $mode)
+        if ([string]$f.paused -eq 'true') { Show-Warn '配置状态：已暂停' } else { Show-Info '配置状态：未设为暂停（不等于进程正在运行）' }
+        if ($syncFolderRuntime.ContainsKey([string]$f.id)) {
+            $st = $syncFolderRuntime[[string]$f.id]
+            Write-Host ("运行状态：{0}；需要文件：{1}；错误：{2}" -f $st.state,$st.needFiles,$st.errors)
         }
-    }catch{Write-Host "配置文件：$syncConfig";Show-Warn '无法解析 Syncthing 配置'}
-}else{Write-Host '没有找到 Syncthing 配置文件' -ForegroundColor DarkGray}
-
-Show-Section '局域网暴露'
-$exposure=@()
-if(@($tcpListeners|Where-Object{$_.LocalPort -in 139,445}).Count){$exposure+=[pscustomobject]@{Name='Windows SMB';Port='139 / 445';Type='文件共享';Level='正常'}}
-foreach($a in $apps){foreach($p in @($a.LANTCP|Sort-Object -Unique)){
-    $lvl=if($a.Category -eq '网络加速'){'第三方服务'}elseif($a.Category -in @('代理工具','VPN / 隧道')){'代理 / 隧道'}else{'正常'}
-    $exposure+=[pscustomobject]@{Name=$a.Name;Port=$p;Type=$a.Category;Level=$lvl}
-}}
-foreach($e in $exposure|Sort-Object Type,Name,Port){$c=if($e.Level -eq '正常'){'Gray'}else{'Yellow'};Write-Host ("{0} : {1} / {2}" -f $e.Name,$e.Port,$e.Type) -ForegroundColor $c}
-
-Show-Section '局域网端口自测'
-if($wifiIP){
-    $ports=@()
-    foreach($a in $apps){foreach($p in $a.LANTCP){if($ports -notcontains $p){$ports+=$p}}}
-    if(@($tcpListeners|Where-Object{$_.LocalPort -eq 445}).Count -and $ports -notcontains 445){$ports+=445}
-    foreach($p in $ports|Sort-Object){if(Test-TcpSelfConnection $wifiIP $p){Write-Host ("{0}:{1} -> 本机连接成功" -f $wifiIP,$p) -ForegroundColor Green}else{Write-Host ("{0}:{1} -> 本机连接失败/被阻断" -f $wifiIP,$p) -ForegroundColor Yellow}}
-    Show-Info '此测试只证明电脑自己访问 WLAN 地址是否成功，不等于手机一定能访问。'
+        elseif ($syncRestStatus -eq 'OK') { Show-Unknown '该文件夹的运行状态未取得' }
+    }
 }
 
-Show-Section '结论'
-if($normalShares.Count){Show-OK '有可直接浏览的 SMB 共享文件夹'}
-if($syncthingApps.Count){Show-OK '有 Syncthing 文件同步'}
-if($localSendApps.Count){Show-OK '有 LocalSend 局域网文件传输'}
-if(($apps|Where-Object{$_.Category -eq '网络加速'}).Count){Show-Info '检测到网络加速 / 游戏加速软件'}
-if(($apps|Where-Object{$_.Category -in @('代理工具','VPN / 隧道')}).Count){Show-Info '检测到代理或 VPN / 隧道软件'}
-if($upnpFound -and -not $dlnaFound){Show-Info '检测到 UPnP / SSDP，但目前没有确认 DLNA 媒体共享'}
+Show-Section '其他文件服务'
+if ($nfsProbeStatus -eq 'OK') {
+    if ($nfsShares.Count) { Show-OK ("Windows NFS：发现 {0} 个共享" -f $nfsShares.Count) } else { Show-Info 'Windows NFS：查询成功，没有发现共享' }
+} else { Show-Unknown 'Windows NFS：命令不可用或查询失败；第三方 NFS 未识别' }
+
+if ($ftpService.Found -eq $true -and $ftpService.State -eq 'Running') { Show-OK 'Windows FTP（ftpsvc）：正在运行' }
+elseif ($ftpService.Found -eq $true) { Show-Info ("Windows FTP（ftpsvc）：{0}" -f $ftpService.State) }
+elseif ($ftpService.Found -eq $false) { Show-Info 'Windows FTP（ftpsvc）：未安装' }
+else { Show-Unknown 'Windows FTP（ftpsvc）：状态未知' }
+Show-Unknown '第三方 FTP：未逐一识别；请看下方全部 TCP 监听'
+
+if ($sshService.Found -eq $true -and $sshService.State -eq 'Running') { Show-OK 'Windows OpenSSH（sshd）：正在运行' }
+elseif ($sshService.Found -eq $true) { Show-Info ("Windows OpenSSH（sshd）：{0}" -f $sshService.State) }
+elseif ($sshService.Found -eq $false) { Show-Info 'Windows OpenSSH（sshd）：未安装' }
+else { Show-Unknown 'Windows OpenSSH（sshd）：状态未知' }
+Show-Unknown '第三方 SFTP / SSH：未逐一识别；请看下方全部 TCP 监听'
+
+if ($null -eq $webdav) { Show-Unknown 'IIS WebDAV 模块：命令不可用或查询失败' }
+elseif ($webdav) { Show-OK 'IIS WebDAV 模块：已确认' }
+else { Show-Info 'IIS WebDAV 模块：查询成功，未发现' }
+Show-Unknown '第三方 WebDAV：未逐一识别'
+
+$mediaApps = @($apps | Where-Object { $_.Category -eq '媒体服务器' -and $_.LANTCP.Count -gt 0 })
+if ($mediaApps.Count) { Show-Info ('发现媒体服务器程序的局域网监听：' + (($mediaApps.Name | Sort-Object -Unique) -join '、')) }
+elseif ($wmpService.Found -eq $true -and $wmpService.State -eq 'Running') { Show-Info 'Windows 媒体共享服务（WMPNetworkSvc）正在运行；未做跨设备媒体访问验证' }
+elseif (($ssdpService.State -eq 'Running') -or ($upnpService.State -eq 'Running')) { Show-Info 'UPnP / SSDP 服务正在运行，但这不等于存在 DLNA 媒体共享' }
+else { Show-Info '没有确认 DLNA 媒体共享' }
+
+if ($localSendApps.Count) { Show-OK 'LocalSend：发现正在运行的进程和监听（未做跨设备验证）' }
+elseif ($allProcessesOk) { Show-Info 'LocalSend：未发现正在运行的已识别进程' }
+else { Show-Unknown 'LocalSend：进程查询失败' }
+
+Show-Section '局域网 TCP 监听摘要'
+if (-not $tcpProbeOk) { Show-Unknown 'TCP 监听查询失败' }
+elseif ($exposureRows.Count -eq 0) { Show-Info '没有发现非回环 TCP 监听' }
+else {
+    foreach ($row in $exposureRows) {
+        Write-Host ''
+        Write-Host ("TCP {0}  PID {1}  {2}" -f $row.Port,$row.PID,$row.Owner) -ForegroundColor Cyan
+        Write-Host ("范围：{0}；绑定：{1}" -f (($row.Scopes -join ' / '),($row.Bindings -join ', ')))
+        Write-Host ("说明：{0}" -f $row.Description)
+    }
+    Show-Info '这里列出所有非回环监听；监听存在不等于防火墙、路由器或其他设备已经允许访问。'
+}
+
+Show-Section '本机地址端口自测'
+if ($selfTestResults.Count) {
+    foreach ($t in $selfTestResults) {
+        if ($t.Success) { Show-OK ("{0}:{1} 本机连接成功" -f $t.Address,$t.Port) }
+        else { Show-Warn ("{0}:{1} 本机连接失败或超时" -f $t.Address,$t.Port) }
+    }
+}
+else { Show-Info '没有执行端口自测' }
+Show-Info '本测试只从同一台电脑访问自己的地址，不能替代另一台设备的登录、读写或权限验证。'
+
+Show-Section '其他软件提示'
+if (($apps | Where-Object { $_.Category -eq '网络加速' }).Count) { Show-Info '检测到网络加速软件进程；未据此判断它当前是否在加速流量' }
+if (($apps | Where-Object { $_.Category -in @('代理工具','VPN / 隧道') }).Count) { Show-Info '检测到代理或 VPN / 隧道软件进程；进程存在不等于当前流量正在经过它' }
 
 # ============================================================
-# 专业信息
+# 专业详细信息
 # ============================================================
 Show-Title '专业详细信息'
 
 Show-Section 'SMB 配置'
-try{Get-SmbServerConfiguration|Select-Object EnableSMB1Protocol,EnableSMB2Protocol,EncryptData,RequireSecuritySignature|Format-List|Out-Host}catch{Show-Bad '无法读取 SMB 配置'}
+if ($smbConfigOk) {
+    $smbCfg | Select-Object EnableSMB1Protocol,EnableSMB2Protocol,EncryptData,RequireSecuritySignature | Format-List | Out-Host
+}
+else { Show-Unknown '无法读取 SMB 配置' }
 
 Show-Section 'SMB 端口'
-@($tcpListeners|Where-Object{$_.LocalPort -in 139,445}|Select-Object LocalAddress,LocalPort,OwningProcess|Sort-Object LocalPort,LocalAddress|Format-Table -AutoSize|Out-Host)
+if (-not $tcpProbeOk) { Show-Unknown 'TCP 监听查询失败' }
+elseif ($smbTcpListeners.Count) {
+    $smbTcpListeners | Select-Object LocalAddress,LocalPort,OwningProcess | Sort-Object LocalPort,LocalAddress | Format-Table -AutoSize | Out-Host
+}
+else { Show-Info '没有发现非回环 SMB 端口监听' }
 
 Show-Section '管理员 / 隐藏共享'
-if($hiddenShares.Count){foreach($s in $hiddenShares){Write-Host ("{0} -> {1}" -f $s.Name,$s.Path) -ForegroundColor DarkYellow}}else{Write-Host '没有发现隐藏共享' -ForegroundColor DarkGray}
+if (-not $smbSharesOk) { Show-Unknown 'SMB 共享查询失败' }
+elseif ($hiddenShares.Count) { foreach ($s in $hiddenShares) { Write-Host ("{0} -> {1}" -f $s.Name,$s.Path) -ForegroundColor DarkYellow } }
+else { Show-Info '没有发现隐藏共享' }
 
 Show-Section '打印机共享'
-if($printerShares.Count){foreach($s in $printerShares){Write-Host ("{0} -> {1}" -f $s.Name,$s.Path) -ForegroundColor Cyan}}else{Write-Host '没有打印机共享' -ForegroundColor DarkGray}
+if ($printerShares.Count) { foreach ($s in $printerShares) { Write-Host ("{0} -> {1}" -f $s.Name,$s.Path) } }
+else { Show-Info '没有发现打印机共享' }
 
-Show-Section 'SMB / NTFS 原始 ACL'
-foreach($s in $normalShares){
-    Write-Host ""
-    Write-Host ("共享：{0}" -f $s.Name) -ForegroundColor Cyan
-    Write-Host ("路径：{0}" -f $s.Path) -ForegroundColor Gray
-    Write-Host '共享 ACL：' -ForegroundColor Yellow
-    @(Get-SmbShareAccess -Name $s.Name|Select-Object AccountName,AccessControlType,AccessRight|Format-Table -AutoSize|Out-String -Width 220)|Write-Host
-    if($s.Path -and (Test-Path $s.Path)){
-        Write-Host 'NTFS ACL：' -ForegroundColor Yellow
-        @(Get-Acl $s.Path|Select-Object -ExpandProperty Access|Select-Object IdentityReference,AccessControlType,FileSystemRights,IsInherited|Format-Table -AutoSize|Out-String -Width 220)|Write-Host
+Show-Section 'SMB / NTFS 权限分层'
+if (-not $smbSharesOk) { Show-Unknown 'SMB 共享查询失败' }
+elseif ($normalShares.Count -eq 0) { Show-Info '没有普通共享文件夹' }
+else {
+    foreach ($s in $normalShares) {
+        $view = $aclViews[[string]$s.Name]
+        Write-Host ''
+        Write-Host ("共享：{0}" -f $s.Name) -ForegroundColor Cyan
+        Write-Host ("路径：{0}" -f $s.Path) -ForegroundColor Gray
+
+        if ($view.Share.Status -eq 'OK') {
+            Write-Host '共享层：' -ForegroundColor Yellow
+            foreach ($r in $view.Share.Rows) { Write-Host ("  {0}  {1}  {2}" -f $r.AccountName,$r.AccessControlType,$r.AccessRight) }
+            Write-Host ("共享层上限：{0}" -f $view.Share.Ceiling)
+        }
+        else { Show-Unknown ('共享层读取失败：' + $view.Share.Message) }
+
+        if ($view.Ntfs.Status -eq 'OK') {
+            Write-Host 'NTFS 层（已把数值权限解码）：' -ForegroundColor Yellow
+            foreach ($r in $view.Ntfs.Rows) {
+                Write-Host ("  {0}  {1}  {2}  Inherited={3}" -f $r.Identity,$r.Type,$r.Rights,$r.Inherited)
+            }
+        }
+        else { Show-Unknown ('NTFS 层读取失败：' + $view.Ntfs.Message) }
     }
+    Show-Info '共享层和 NTFS 层都只是配置证据。具体手机账号的最终权限还要结合账号、组、拒绝项和网络登录方式。'
 }
 
-Show-Section 'NFS'
-if($nfsShares.Count){$nfsShares|Format-Table -AutoSize|Out-Host}else{Write-Host '没有 NFS 共享' -ForegroundColor DarkGray}
-Show-Section 'FTP'
-if($ftp){$ftp|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-Host}else{Write-Host 'FTP 服务不存在' -ForegroundColor DarkGray}
-Show-Section 'OpenSSH / SFTP'
-if($sshd){$sshd|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-Host}else{Write-Host 'OpenSSH SSHD 服务不存在' -ForegroundColor DarkGray}
-Show-Section 'IIS / WebDAV'
-Write-Host "WebDAV 模块：$webdav"
-if($iis.Count){$iis|Select-Object Name,State,PhysicalPath,Bindings|Format-List|Out-Host}else{Write-Host '没有 IIS 站点' -ForegroundColor DarkGray}
+Show-Section 'Windows 文件服务组件'
+if ($nfsProbeStatus -eq 'OK') {
+    if ($nfsShares.Count) { $nfsShares | Format-Table -AutoSize | Out-Host } else { Show-Info 'Windows NFS 查询成功，没有共享' }
+}
+else { Show-Unknown 'Windows NFS 命令不可用或查询失败' }
+
+if ($ftpService.Found -eq $true) { Write-Host ("ftpsvc：{0}，StartMode={1}" -f $ftpService.State,$ftpService.StartMode) }
+elseif ($ftpService.Found -eq $false) { Show-Info 'ftpsvc：未安装' }
+else { Show-Unknown 'ftpsvc：查询失败' }
+
+if ($sshService.Found -eq $true) { Write-Host ("sshd：{0}，StartMode={1}" -f $sshService.State,$sshService.StartMode) }
+elseif ($sshService.Found -eq $false) { Show-Info 'sshd：未安装' }
+else { Show-Unknown 'sshd：查询失败' }
+
+if ($null -eq $webdav) { Show-Unknown 'IIS WebDAV 模块：不可用或查询失败' }
+else { Write-Host ("IIS WebDAV 模块：{0}" -f $webdav) }
+if ($iis.Count) { $iis | Select-Object Name,State,PhysicalPath,Bindings | Format-List | Out-Host }
+elseif ($iisStatus -eq 'OK') { Show-Info '没有发现 IIS 站点' }
+else { Show-Unknown 'IIS 站点查询失败或 IIS 命令不可用' }
 
 Show-Section '已识别程序'
-foreach($a in $apps){
+if ($apps.Count -eq 0) { Show-Info '没有匹配到已分类程序' }
+foreach ($a in $apps) {
     Write-Host ''
     Write-Host ("类别   : {0}" -f $a.Category) -ForegroundColor Magenta
     Write-Host ("名称   : {0}" -f $a.Name) -ForegroundColor Cyan
     Write-Host ("用途   : {0}" -f $a.Purpose)
     Write-Host ("可信度 : {0}" -f $a.Score)
-    Write-Host ("PID    : {0}" -f (($a.PIDs|Sort-Object -Unique)-join ', '))
-    Write-Host ("局域网 TCP : {0}" -f (($a.LANTCP|Sort-Object -Unique)-join ', '))
-    Write-Host ("本机 TCP   : {0}" -f (($a.LocalTCP|Sort-Object -Unique)-join ', '))
-    Write-Host ("UDP        : {0}" -f (($a.UDP|Sort-Object -Unique)-join ', '))
-    foreach($p in $a.Paths|Sort-Object -Unique){Write-Host ("  {0}" -f $p) -ForegroundColor DarkGray}
+    Write-Host ("PID    : {0}" -f (($a.PIDs | Sort-Object -Unique) -join ', '))
+    Write-Host ("非回环 TCP : {0}" -f (($a.LANTCP | Sort-Object -Unique) -join ', '))
+    Write-Host ("仅本机 TCP : {0}" -f (($a.LocalTCP | Sort-Object -Unique) -join ', '))
+    Write-Host ("UDP        : {0}" -f (($a.UDP | Sort-Object -Unique) -join ', '))
+    foreach ($p in $a.Paths | Sort-Object -Unique) { Write-Host ("  {0}" -f $p) -ForegroundColor DarkGray }
 }
 
 Show-Section 'qBittorrent 专业信息'
-if($qbitInfo.Path){Write-Host "配置文件：$($qbitInfo.Path)" -ForegroundColor Gray}else{Write-Host '没有找到 qBittorrent 配置文件' -ForegroundColor DarkGray}
-if($qbitInfo.WebUIPort){Write-Host "WebUI 端口：$($qbitInfo.WebUIPort)" -ForegroundColor Cyan}else{Write-Host 'WebUI 端口：配置中没有识别到' -ForegroundColor DarkGray}
-if($qbitInfo.WebUIAddress){Write-Host "WebUI 地址：$($qbitInfo.WebUIAddress)"}
-if($qbitInfo.Https){Write-Host "WebUI HTTPS：$($qbitInfo.Https)"}
-if($qbitInfo.TorrentPort){Write-Host "BT 端口：$($qbitInfo.TorrentPort)"}
-$qbitLanPorts2 = @($apps | Where-Object { $_.Name -eq 'qBittorrent' } | ForEach-Object { $_.LANTCP } | Sort-Object -Unique)
-if($qbitInfo.WebUIPort -and ($qbitLanPorts2 -contains $qbitInfo.WebUIPort)){Show-OK ("检测到 qBittorrent WebUI 局域网监听：TCP {0}" -f $qbitInfo.WebUIPort)}elseif($qbitInfo.WebUIPort){Show-Info ("WebUI 端口为 {0}，但当前没有发现该端口属于 qBittorrent 的局域网 LISTEN" -f $qbitInfo.WebUIPort)}else{Show-Info '当前没有识别到 qBittorrent WebUI 独立监听'}
+if ($qbitInfo.Path) { Write-Host "配置文件：$($qbitInfo.Path)" -ForegroundColor Gray } else { Show-Info '没有找到配置文件' }
+if ($qbitInfo.WebUIPort) { Write-Host "WebUI 端口：$($qbitInfo.WebUIPort)" } else { Show-Info '没有从配置中识别到 WebUI 端口' }
+if ($qbitInfo.WebUIAddress) { Write-Host "WebUI 地址：$($qbitInfo.WebUIAddress)" }
+if ($qbitInfo.Https) { Write-Host "WebUI HTTPS：$($qbitInfo.Https)" }
+if ($qbitInfo.TorrentPort) { Write-Host "BT 端口：$($qbitInfo.TorrentPort)" }
+$qbitLanPorts = @($apps | Where-Object { $_.Name -eq 'qBittorrent' } | ForEach-Object { $_.LANTCP } | Sort-Object -Unique)
+if ($qbitInfo.WebUIPort -and ($qbitLanPorts -contains $qbitInfo.WebUIPort)) { Show-OK ("发现 qBittorrent WebUI 非回环监听：TCP {0}" -f $qbitInfo.WebUIPort) }
+elseif ($qbitInfo.WebUIPort) { Show-Unknown ("配置端口为 {0}，但没有把它匹配到 qBittorrent 的非回环 LISTEN" -f $qbitInfo.WebUIPort) }
+else { Show-Info '没有匹配到独立的 qBittorrent WebUI 监听' }
 
 Show-Section 'aria2 专业信息'
-if($ariaInfo.Path){Write-Host "配置文件：$($ariaInfo.Path)" -ForegroundColor Gray}else{Write-Host '没有读取到 aria2 配置文件' -ForegroundColor DarkGray}
-if($null -ne $ariaInfo.EnableRPC){Write-Host "RPC：$($ariaInfo.EnableRPC)"}
-if($ariaInfo.RPCPort){Write-Host "RPC 端口：$($ariaInfo.RPCPort)"}
-if($null -ne $ariaInfo.RPCAll){Write-Host "RPC 全接口监听：$($ariaInfo.RPCAll)"}
-if($ariaInfo.BTPort){Write-Host "BT 监听端口：$($ariaInfo.BTPort)"}
-if($ariaInfo.DHTPort){Write-Host "DHT 端口：$($ariaInfo.DHTPort)"}
-if($ariaInfo.HasSecret){Show-OK '检测到 RPC 认证参数'}elseif($ariaInfo.EnableRPC -eq 'true'){Show-Warn 'RPC 已开启，但没有检测到 rpc-secret'}
-$ariaLanPorts2 = @($apps | Where-Object { $_.Name -eq 'aria2' } | ForEach-Object { $_.LANTCP } | Sort-Object -Unique)
-if($ariaInfo.RPCPort -and ($ariaLanPorts2 -contains $ariaInfo.RPCPort)){Show-Warn ("RPC TCP {0}：对局域网开放" -f $ariaInfo.RPCPort)}elseif($ariaInfo.RPCPort){Show-OK ("RPC TCP {0}：仅本机监听，手机不能直接连接" -f $ariaInfo.RPCPort)}
-if($ariaInfo.BTPort -and ($ariaLanPorts2 -contains $ariaInfo.BTPort)){Show-Info ("BT TCP {0}：对局域网开放" -f $ariaInfo.BTPort)}
+if ($ariaInfo.Path) { Write-Host "配置文件：$($ariaInfo.Path)" -ForegroundColor Gray } else { Show-Info '没有读取到 aria2 配置文件' }
+if ($null -ne $ariaInfo.EnableRPC) { Write-Host "RPC：$($ariaInfo.EnableRPC)" }
+if ($ariaInfo.RPCPort) { Write-Host "RPC 端口：$($ariaInfo.RPCPort)" }
+if ($null -ne $ariaInfo.RPCAll) { Write-Host "RPC 全接口配置：$($ariaInfo.RPCAll)" }
+if ($ariaInfo.BTPort) { Write-Host "BT 端口：$($ariaInfo.BTPort)" }
+if ($ariaInfo.DHTPort) { Write-Host "DHT 端口：$($ariaInfo.DHTPort)" }
+if ($ariaInfo.HasSecret) { Show-OK '配置中检测到 RPC 认证参数（值已隐藏）' }
+elseif ($ariaInfo.EnableRPC -eq 'true') { Show-Warn 'RPC 已开启，但没有从当前配置格式中确认 rpc-secret' }
+$ariaLanPorts = @($apps | Where-Object { $_.Name -eq 'aria2' } | ForEach-Object { $_.LANTCP } | Sort-Object -Unique)
+if ($ariaInfo.RPCPort -and ($ariaLanPorts -contains $ariaInfo.RPCPort)) { Show-Warn ("RPC TCP {0}：实际存在非回环监听" -f $ariaInfo.RPCPort) }
+elseif ($ariaInfo.RPCPort) { Show-Info ("RPC TCP {0}：没有匹配到非回环监听" -f $ariaInfo.RPCPort) }
+if ($ariaInfo.BTPort -and ($ariaLanPorts -contains $ariaInfo.BTPort)) { Show-Info ("BT TCP {0}：实际存在非回环监听" -f $ariaInfo.BTPort) }
 
-Show-Section 'Syncthing 专业信息'
-foreach($p in @($allProcesses|Where-Object{$_.Name -match '^syncthing\.exe$'})){
-    Write-Host ("PID：{0}" -f $p.ProcessId)
-    Write-Host ("路径：{0}" -f $p.ExecutablePath)
-    Write-Host ("命令行：{0}" -f $p.CommandLine) -ForegroundColor DarkGray
+Show-Section 'Syncthing 运行证据'
+if (-not $allProcessesOk) { Show-Unknown '进程查询失败' }
+elseif ($syncProcessPresent) {
+    foreach ($p in @($allProcesses | Where-Object { $_.Name -match '^syncthing\.exe$|^synctrayzor\.exe$' })) {
+        Write-Host ("PID：{0}" -f $p.ProcessId)
+        Write-Host ("路径：{0}" -f $p.ExecutablePath)
+    }
 }
-foreach($port in 8384,22000,21027){
-    Write-Host ""
-    Write-Host ("{0}：" -f $port) -ForegroundColor Cyan
-    $t=@($tcpListeners|Where-Object{$_.LocalPort -eq $port}|Select-Object LocalAddress,LocalPort,OwningProcess)
-    $u=@($allUdp|Where-Object{$_.LocalPort -eq $port}|Select-Object LocalAddress,LocalPort,OwningProcess)
-    if($t.Count){Write-Host 'TCP：' -ForegroundColor Gray;$t|Format-Table -AutoSize|Out-Host}
-    if($u.Count){Write-Host 'UDP：' -ForegroundColor Gray;$u|Format-Table -AutoSize|Out-Host}
+else { Show-Info '没有发现 syncthing.exe / synctrayzor.exe' }
+
+foreach ($sp in $syncPorts) {
+    Write-Host ''
+    Write-Host ("端口 {0}：" -f $sp) -ForegroundColor Cyan
+    $tc = @($tcpListeners | Where-Object { [int]$_.LocalPort -eq $sp } | Select-Object LocalAddress,LocalPort,OwningProcess)
+    $uc = @($allUdp | Where-Object { [int]$_.LocalPort -eq $sp } | Select-Object LocalAddress,LocalPort,OwningProcess)
+    if ($tc.Count) { Write-Host 'TCP：' -ForegroundColor Gray; $tc | Format-Table -AutoSize | Out-Host } else { Write-Host 'TCP：未发现' -ForegroundColor DarkGray }
+    if ($uc.Count) { Write-Host 'UDP：' -ForegroundColor Gray; $uc | Format-Table -AutoSize | Out-Host } else { Write-Host 'UDP：未发现' -ForegroundColor DarkGray }
 }
+if ($syncRestStatus -eq 'OK') {
+    if ($syncSystemStatus.uptime) { Write-Host ("REST uptime：{0} 秒" -f $syncSystemStatus.uptime) }
+    if ($null -ne $syncConnectedDevices) { Write-Host ("已连接设备：{0}" -f $syncConnectedDevices) }
+}
+elseif ($syncRestStatus -eq 'Failed') { Show-Warn $syncRestMessage }
+else { Show-Info $syncRestMessage }
 
 Show-Section '当前 SMB 会话'
-try{$ss=@(Get-SmbSession);if($ss.Count){$ss|Select-Object ClientComputerName,ClientUserName,NumOpens,Dialect|Format-Table -AutoSize|Out-Host}else{Write-Host '当前没有 SMB 客户端会话' -ForegroundColor DarkGray}}catch{Write-Host '无法读取 SMB 会话' -ForegroundColor DarkGray}
-
-Show-Section '第三方 TCP 监听'
-$tp=@{}
-foreach($x in $tcpListeners){$pidValue=[int]$x.OwningProcess;$pr=$allProcesses|Where-Object{[int]$_.ProcessId -eq $pidValue}|Select-Object -First 1;if(-not $pr){continue};$n=[string]$pr.Name;if($n -in @('System','svchost.exe','lsass.exe','services.exe','wininit.exe','spoolsv.exe','winlogon.exe')){continue};$key="$pidValue|$($x.LocalPort)";if(-not $tp.ContainsKey($key)){$tp[$key]=[ordered]@{PID=$pidValue;Port=[int]$x.LocalPort;Name=$n;Path=[string]$pr.ExecutablePath;LAN=New-Object System.Collections.ArrayList;Local=New-Object System.Collections.ArrayList}};$i=$tp[$key];$ad=[string]$x.LocalAddress;if(Test-IsLoopback $ad){if(-not $i.Local.Contains($ad)){[void]$i.Local.Add($ad)}}else{if(-not $i.LAN.Contains($ad)){[void]$i.LAN.Add($ad)}}}
-foreach($i in $tp.Values|Sort-Object Port,Name){Write-Host '';Write-Host ("{0}  PID {1}  {2}" -f $i.Port,$i.PID,$i.Name) -ForegroundColor Cyan;if($i.LAN.Count){Write-Host ("局域网：{0}" -f ($i.LAN-join ', ')) -ForegroundColor Green};if($i.Local.Count){Write-Host ("本机：{0}" -f ($i.Local-join ', ')) -ForegroundColor DarkGray};if($i.Path){Write-Host ("位置：{0}" -f $i.Path) -ForegroundColor DarkGray}}
-
-Show-Section '重要 UDP'
-$udpPorts=137,138,1900,5353,5355,21027
-$seen=@{}
-foreach($u in $allUdp){$port=[int]$u.LocalPort;if($udpPorts-notcontains $port){continue};$pidValue=[int]$u.OwningProcess;$key="$port|$pidValue";if($seen.ContainsKey($key)){continue};$seen[$key]=$true;$pr=$allProcesses|Where-Object{[int]$_.ProcessId -eq $pidValue}|Select-Object -First 1;$name=if($pr){$pr.Name}else{'未知'};$d=switch($port){137{'SMB / NetBIOS 名称'};138{'SMB / NetBIOS 数据报'};1900{'UPnP / SSDP'};5353{'mDNS'};5355{'LLMNR'};21027{'Syncthing 本地发现'}};Write-Host ("{0}  {1}  PID {2}  {3}" -f $port,$d,$pidValue,$name)}
-
-Show-Section '相关 Windows 服务'
-foreach($sn in @('LanmanServer','LanmanWorkstation','MSiSCSI','SSDPSRV','upnphost','WMPNetworkSvc','sshd','ftpsvc')){$s=Get-Service $sn -ErrorAction SilentlyContinue;if($s){Write-Host ("{0,-18} {1,-10} {2}" -f $s.Name,$s.Status,$s.StartType)}}
-
-Show-Section '防火墙'
-try{Get-NetFirewallProfile|Select-Object Name,Enabled,DefaultInboundAction,DefaultOutboundAction|Format-Table -AutoSize|Out-Host}catch{Show-Bad '无法读取防火墙配置'}
-
-Show-Section 'SMB 防火墙检查'
-
 try {
-    $fwRules = @(
-        Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow
-    )
+    $ss = @(Get-SmbSession -ErrorAction Stop)
+    if ($ss.Count) { $ss | Select-Object ClientComputerName,ClientUserName,NumOpens,Dialect | Format-Table -AutoSize | Out-Host }
+    else { Show-Info '当前没有 SMB 客户端会话' }
+}
+catch { Show-Unknown ('SMB 会话查询失败：' + (Get-ErrorText $_)) }
 
-    $fwMatches = @()
-
-    foreach($r in $fwRules) {
-        $dn = [string]$r.DisplayName
-        $dg = [string]$r.DisplayGroup
-        $gn = [string]$r.Group
-
-        $text = ($dn + ' ' + $dg + ' ' + $gn)
-
-        # 不再调用 Get-NetFirewallPortFilter。
-        # Windows 不同版本 / 本地化环境在这个关联调用上容易失败。
-        # 直接根据 Windows 自带“文件和打印机共享 / 网络发现”规则名判断。
-        $isSMB = (
-            $text -match '(?i)SMB-In|NB-Session-In|NB-Name-In|NB-Datagram-In|File and Printer Sharing|文件和打印机共享'
-        )
-
-        if($isSMB) {
-            $fwMatches += [pscustomobject]@{
-                Name = $dn
-                Profile = [string]$r.Profile
-                Action = [string]$r.Action
-                Group = $dg
-            }
+Show-Section '全部 TCP 监听（含仅本机）'
+if (-not $tcpProbeOk) { Show-Unknown 'TCP 监听查询失败' }
+else {
+    $tp = @{}
+    foreach ($x in $tcpListeners) {
+        $pidValue = [int]$x.OwningProcess
+        $pr = if ($processByPid.ContainsKey($pidValue)) { $processByPid[$pidValue] } else { $null }
+        $procName = if ($pr) { [string]$pr.Name } else { '未知进程' }
+        $path = if ($pr) { [string]$pr.ExecutablePath } else { '' }
+        $key = [string]$pidValue + '|' + [string]$x.LocalPort
+        if (-not $tp.ContainsKey($key)) {
+            $tp[$key] = [ordered]@{PID=$pidValue;Port=[int]$x.LocalPort;Name=$procName;Path=$path;Bindings=(New-Object System.Collections.ArrayList);Scopes=(New-Object System.Collections.ArrayList)}
         }
+        $item = $tp[$key]
+        $addr = [string]$x.LocalAddress
+        if (-not $item.Bindings.Contains($addr)) { [void]$item.Bindings.Add($addr) }
+        $scope = Get-BindScope $addr
+        if (-not $item.Scopes.Contains($scope)) { [void]$item.Scopes.Add($scope) }
     }
-
-    $fwMatches = @(
-        $fwMatches |
-        Sort-Object Profile, Name -Unique
-    )
-
-    if($fwMatches.Count -gt 0) {
-        $fwMatches | Format-Table -AutoSize | Out-Host
-        Show-OK '检测到 Windows 文件共享 / SMB 入站允许规则'
-    }
-    else {
-        Show-Warn '没有找到明确的 SMB / 文件共享入站允许规则'
+    foreach ($i in $tp.Values | Sort-Object Port,Name) {
+        Write-Host ''
+        Write-Host ("{0}  PID {1}  {2}" -f $i.Port,$i.PID,$i.Name) -ForegroundColor Cyan
+        Write-Host ("范围：{0}；绑定：{1}" -f (($i.Scopes -join ' / '),($i.Bindings -join ', ')))
+        if ($i.Path) { Write-Host ("位置：{0}" -f $i.Path) -ForegroundColor DarkGray }
     }
 }
-catch {
-    Show-Warn ("防火墙规则读取失败：{0}" -f $_.Exception.Message)
+
+Show-Section '重要 UDP'
+if (-not $udpProbeOk) { Show-Unknown 'UDP 监听查询失败' }
+else {
+    $udpPorts = 137,138,1900,5353,5355,21027
+    $seen = @{}
+    foreach ($u in $allUdp) {
+        $port = [int]$u.LocalPort
+        if ($udpPorts -notcontains $port) { continue }
+        $pidValue = [int]$u.OwningProcess
+        $key = [string]$port + '|' + [string]$pidValue
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $pr = if ($processByPid.ContainsKey($pidValue)) { $processByPid[$pidValue] } else { $null }
+        $name = if ($pr) { [string]$pr.Name } else { '未知' }
+        $desc = switch ($port) { 137 { 'SMB / NetBIOS 名称' }; 138 { 'SMB / NetBIOS 数据报' }; 1900 { 'UPnP / SSDP' }; 5353 { 'mDNS' }; 5355 { 'LLMNR' }; 21027 { 'Syncthing 本地发现' } }
+        Write-Host ("{0}  {1}  PID {2}  {3}" -f $port,$desc,$pidValue,$name)
+    }
+}
+
+Show-Section '相关 Windows 服务'
+if (-not $allServicesOk) { Show-Unknown 'Windows 服务查询失败' }
+else {
+    foreach ($sn in @('LanmanServer','LanmanWorkstation','MSiSCSI','SSDPSRV','upnphost','WMPNetworkSvc','sshd','ftpsvc')) {
+        $v = Get-WindowsServiceView $sn
+        if ($v.Found -eq $true) { Write-Host ("{0,-18} {1,-10} {2}" -f $sn,$v.State,$v.StartMode) }
+        elseif ($v.Found -eq $false) { Write-Host ("{0,-18} {1}" -f $sn,'未安装') -ForegroundColor DarkGray }
+    }
+}
+
+Show-Section '防火墙配置（ActiveStore）'
+try {
+    Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | Select-Object Name,Enabled,DefaultInboundAction,DefaultOutboundAction | Format-Table -AutoSize | Out-Host
+}
+catch { Show-Unknown ('无法读取 ActiveStore 防火墙配置：' + (Get-ErrorText $_)) }
+
+Show-Section 'SMB 防火墙精确匹配'
+if (-not $smbFirewall) { Show-Unknown '没有完成匹配' }
+else {
+    Write-Host ("当前网络类型：{0}" -f $primaryProfileName)
+    Write-Host ("结果：{0}" -f $smbFirewall.Message)
+    if ($smbFirewall.Allow.Count) {
+        Write-Host '入站 Allow：' -ForegroundColor Yellow
+        $smbFirewall.Allow | Select-Object Name,Profile,Ports,Protocol,Program,Service | Format-Table -AutoSize | Out-Host
+    }
+    if ($smbFirewall.Block.Count) {
+        Write-Host '入站 Block：' -ForegroundColor Yellow
+        $smbFirewall.Block | Select-Object Name,Profile,Ports,Protocol,Program,Service | Format-Table -AutoSize | Out-Host
+    }
+    Show-Info '只匹配已启用、入站、TCP 139/445、当前网络配置文件的规则；不再把 ICMP、LLMNR 或打印后台处理程序规则算作 SMB 文件访问。'
 }
 
 # ============================================================
 # 安全摘要
 # ============================================================
 Show-Section '安全摘要'
+if ($smbConfigOk) {
+    if ($smbCfg.EnableSMB1Protocol -eq $false) { Show-OK 'SMB1：已关闭' }
+    else { Show-Warn 'SMB1：开启或状态不是 False' }
 
-try {
-    $smbCfg = Get-SmbServerConfiguration
+    if ($smbCfg.RequireSecuritySignature -eq $true) { Show-OK 'SMB 服务端：强制签名' }
+    else { Show-Info 'SMB 服务端：未强制签名；这是配置事实，风险取决于网络与客户端协商' }
 
-    if($smbCfg.EnableSMB1Protocol -eq $false) {
-        Show-OK 'SMB1：已关闭'
-    }
-    else {
-        Show-Warn 'SMB1：处于开启状态'
-    }
-
-    if($smbCfg.RequireSecuritySignature -eq $true) {
-        Show-OK 'SMB 签名：强制'
-    }
-    else {
-        Show-Warn 'SMB 签名：没有强制要求'
-    }
-
-    if($smbCfg.EncryptData -eq $true) {
-        Show-OK 'SMB 加密：开启'
-    }
-    else {
-        Show-Info 'SMB 加密：未强制开启'
-    }
+    if ($smbCfg.EncryptData -eq $true) { Show-OK 'SMB 服务端：强制加密' }
+    else { Show-Info 'SMB 服务端：未强制加密；这是配置事实，不等同于已发生明文传输' }
 }
-catch {
+else { Show-Unknown 'SMB 安全配置读取失败，不能给出摘要' }
+
+if ($hiddenShares.Count) {
+    Show-Info ('发现管理员/隐藏共享：' + (($hiddenShares.Name | Sort-Object) -join '、') + '；它们没有列为普通候选地址')
 }
 
-if($normalShares.Count -gt 0) {
-    Show-OK '普通共享的共享层权限目前均为只读'
-}
-
-if($hiddenShares.Count -gt 0) {
-    Show-Info '系统仍存在 ADMIN$ / C$ / D$ / E$ / F$ 等管理员隐藏共享；它们没有放进手机普通共享列表。'
-}
+Show-Section '未能完成的探测'
+if ($script:ProbeMessages.Count) { foreach ($m in $script:ProbeMessages) { Show-Unknown $m } }
+else { Show-OK '没有记录到探测异常' }
 
 Show-Title '检查完成'
-Read-Host '按回车键退出'
+if (-not $NoPause) { Read-Host '按回车键退出' }
