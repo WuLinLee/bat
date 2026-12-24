@@ -2,19 +2,18 @@
 chcp 65001 >nul
 
 for %%I in ("%~dp0..\ffmpeg-gs") do set "TOOLDIR=%%~fI"
-if not exist "%TOOLDIR%\ffmpeg.exe" set "TOOLDIR=E:\ffmpeg-gs"
 set "FF=%TOOLDIR%\ffmpeg.exe"
 
 if "%~1"=="" (
     echo 请把视频文件拖到本文件上使用。
     pause
-    exit /b
+    exit /b 1
 )
 
 if not exist "%FF%" (
     echo 找不到 ffmpeg.exe：%FF%
     pause
-    exit /b
+    exit /b 1
 )
 
 rem ========== 检查路径和文件名是否含危险字符 ==========
@@ -36,7 +35,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
     echo "%%~fA" | findstr /c:"!" >nul
@@ -55,7 +54,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
 )
@@ -64,6 +63,7 @@ goto after_bypass
 echo.
 echo 已选择跳过检查，继续执行（若转码失败请改名后重试）...
 :after_bypass
+set "SCRIPT_FAILED=0"
 setlocal enabledelayedexpansion
 rem ==============================================
 
@@ -84,7 +84,7 @@ if errorlevel 1 (
 )
 echo 无效选择，退出
 pause
-exit /b
+exit /b 1
 
 :fmt_ok
 echo.
@@ -112,7 +112,7 @@ if errorlevel 1 (
 )
 echo 无效选择，退出
 pause
-exit /b
+exit /b 1
 
 :video_ok
 echo.
@@ -183,7 +183,7 @@ if errorlevel 1 (
 )
 echo 无效选择，退出
 pause
-exit /b
+exit /b 1
 
 :audio_menu_mp4
 powershell -NoProfile -Command "Write-Host '========== 音频编码 ==========' -ForegroundColor Cyan; Write-Host ''; Write-Host '  1. AAC    192k' -ForegroundColor White; Write-Host '  2. MP3    192k' -ForegroundColor White; Write-Host '  3. AC3    192k' -ForegroundColor White; Write-Host '  4. 复制   保持原编码' -ForegroundColor White; Write-Host ''; Write-Host '  注意 FLAC 和 DTS 格式 MP4 不支持' -ForegroundColor Yellow; Write-Host '  选复制可能失败 请改选 AAC' -ForegroundColor Yellow; Write-Host ''"
@@ -210,7 +210,7 @@ if errorlevel 1 (
 )
 echo 无效选择，退出
 pause
-exit /b
+exit /b 1
 
 :audio_codec_ok
 echo.
@@ -263,7 +263,7 @@ if errorlevel 1 (
 )
 echo 无效选择，退出
 pause
-exit /b
+exit /b 1
 
 :sub_menu_mp4
 powershell -NoProfile -Command "Write-Host '========== 字幕 ==========' -ForegroundColor Cyan; Write-Host ''"
@@ -290,7 +290,7 @@ if errorlevel 1 (
 )
 echo 无效选择，退出
 pause
-exit /b
+exit /b 1
 
 :sub_ok
 echo.
@@ -320,26 +320,45 @@ set "SRC=!SRC!"
 set "OUTBASE=!OUTBASE!"
 set "INNAME=!INNAME!"
 set "OUT=!OUTBASE!-转码!EXT!"
-if exist "!OUT!" del "!OUT!" 2>nul
+set "TMPOUT=!OUTBASE!-转码_!RANDOM!!RANDOM!.tmp!EXT!"
 echo.
 echo 正在转码：!INNAME!
 echo 输入路径: !SRC!
-"!FF!" -y -i "!SRC!" -map 0:v:0 !ACODE! !SCODE! !VCODE! "!OUT!"
-if not exist "!OUT!" (
-    echo   [失败] !INNAME!
-) else (
-    echo   [成功] !INNAME!
+set "HAS_FAIL=0"
+"!FF!" -y -i "!SRC!" -map 0:v:0 !ACODE! !SCODE! !VCODE! "!TMPOUT!"
+set "FFRC=!ERRORLEVEL!"
+set "TMPSZ=0"
+if exist "!TMPOUT!" for %%F in ("!TMPOUT!") do set "TMPSZ=%%~zF"
+set "ITEM_OK=0"
+if "!FFRC!"=="0" if not "!TMPSZ!"=="0" set "ITEM_OK=1"
+if "!ITEM_OK!"=="1" (
+    move /y "!TMPOUT!" "!OUT!" >nul
+    if errorlevel 1 set "ITEM_OK=0"
 )
-endlocal
-endlocal
+if "!ITEM_OK!"=="1" (
+    echo   [成功] !INNAME!
+) else (
+    if exist "!TMPOUT!" del /f /q "!TMPOUT!" 2>nul
+    echo   [失败] !INNAME!
+    set "HAS_FAIL=1"
+)
+endlocal & set "HAS_FAIL=%HAS_FAIL%"
+if "%HAS_FAIL%"=="1" set "SCRIPT_FAILED=1"
+endlocal & set "SCRIPT_FAILED=%SCRIPT_FAILED%"
 shift
 goto loop
 
 :done
-echo.
-echo 全部完成！
+if "!SCRIPT_FAILED!"=="1" (
+    echo.
+    echo 部分文件转换失败！
+) else (
+    echo.
+    echo 全部完成！
+)
 pause
-exit /b
+if "!SCRIPT_FAILED!"=="1" exit /b 1
+exit /b 0
 
 :CheckBypass
 if "%BYPASS%"=="000" exit /b 0

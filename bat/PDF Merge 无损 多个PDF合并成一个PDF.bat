@@ -2,18 +2,17 @@
 chcp 65001 >nul
 setlocal disabledelayedexpansion
 for %%I in ("%~dp0..\ffmpeg-gs\pikepdf-tools.exe") do set "PIKEPDF=%%~fI"
-if not exist "%PIKEPDF%" set "PIKEPDF=E:\ffmpeg-gs\pikepdf-tools.exe"
 if not exist "%PIKEPDF%" (
     echo 找不到 pikepdf-tools.exe。请确认 ffmpeg-gs 文件夹已下载完整。
     pause
-    exit /b
+    exit /b 1
 )
 
 
 if "%~1"=="" (
     echo 请把多个 PDF 文件拖到本文件上使用。
     pause
-    exit /b
+    exit /b 1
 )
 
 rem ========== 检查路径和文件名是否含危险字符 ==========
@@ -34,7 +33,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
     echo "%%~fA" | findstr /c:"!" >nul
@@ -53,7 +52,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
 )
@@ -77,6 +76,7 @@ goto loop
 for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do set "DESKTOP=%%D"
 
 "%PIKEPDF%" merge "%TMPLIST%" "%DESKTOP%"
+set "RC=%ERRORLEVEL%"
 if errorlevel 1 (
     echo.
     echo   合并失败：请检查 PDF 文件是否损坏或被占用。
@@ -84,7 +84,7 @@ if errorlevel 1 (
 
 del "%TMPLIST%" 2>nul
 pause
-exit /b
+exit /b %RC%
 
 :CheckBypass
 if "%BYPASS%"=="000" exit /b 0

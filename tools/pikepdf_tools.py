@@ -92,8 +92,10 @@ def merge(list_path: str, desktop: str) -> int:
                 for page in src.pages:
                     width = float(page.MediaBox[2]) - float(page.MediaBox[0])
                     height = float(page.MediaBox[3]) - float(page.MediaBox[1])
-                    contents = page.obj["/Contents"]
-                    if isinstance(contents, Array):
+                    contents = page.obj.get("/Contents")
+                    if contents is None:
+                        original = b""
+                    elif isinstance(contents, Array):
                         parts = [stream.read_bytes() for stream in contents]
                         original = b"\n".join(parts)
                     else:

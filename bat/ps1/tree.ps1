@@ -370,6 +370,9 @@ try {
 
     Write-Host ""
     Write-Host "===== DONE =====" -ForegroundColor Green
+    if ($script:errCount -gt 0 -or $capturedErrors.Count -gt 0) {
+        exit 2
+    }
     exit 0
 }
 catch {

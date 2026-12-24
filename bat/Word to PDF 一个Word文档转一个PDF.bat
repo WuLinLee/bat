@@ -1,11 +1,18 @@
 @echo off
 chcp 65001 >nul
 setlocal disabledelayedexpansion
+for %%I in ("%~dp0ps1\word_to_pdf.ps1") do set "WORDPS=%%~fI"
 
 if "%~1"=="" (
     echo 请把 Word 文件（.doc/.docx）拖到本文件上使用。
     pause
-    exit /b
+    exit /b 1
+)
+
+if not exist "%WORDPS%" (
+    echo 找不到辅助脚本：%WORDPS%
+    pause
+    exit /b 1
 )
 
 rem ========== 检查路径和文件名是否含危险字符 ==========
@@ -26,7 +33,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续转换，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
     echo "%%~fA" | findstr /c:"!" >nul
@@ -45,7 +52,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续转换，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
 )
@@ -55,6 +62,7 @@ echo.
 echo 已选择跳过检查，继续转换（若转换失败请改名后重试）...
 :after_bypass
 rem ==============================================
+set "SCRIPT_FAILED=0"
 
 rem ========== 转换前提示 ==========
 cls
@@ -85,10 +93,12 @@ rem ================================
 
 echo 正在转换：%~nx1
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; try{$word.Options.ConfirmConversions=$false}catch{}; $doc=$word.Documents.Open($env:SRC,$false,$true,$false); $doc.ExportAsFixedFormat($env:DST,17,$false,0,0,0,0,0,$true,$true,0,$true,$true,$false); $doc.Close($false); $word.Quit();"
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "%WORDPS%" -Source "%SRC%" -Destination "%DST%"
+set "RC=%ERRORLEVEL%"
 
-if not exist "%DST%" (
+if not "%RC%"=="0" (
     echo   [失败] %~nx1
+    set "SCRIPT_FAILED=1"
 ) else (
     echo   [成功] %~nx1
 )
@@ -97,10 +107,16 @@ shift
 goto loop
 
 :done
-echo.
-echo 全部完成！PDF 已输出到桌面。
+if "%SCRIPT_FAILED%"=="1" (
+    echo.
+    echo 部分文件转换失败！
+) else (
+    echo.
+    echo 全部完成！PDF 已输出到桌面。
+)
 pause
-exit /b
+if "%SCRIPT_FAILED%"=="1" exit /b 1
+exit /b 0
 
 :CheckBypass
 if "%BYPASS%"=="000" exit /b 0

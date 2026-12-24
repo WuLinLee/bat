@@ -3,26 +3,25 @@ chcp 65001 >nul
 setlocal disabledelayedexpansion
 
 for %%I in ("%~dp0..\ffmpeg-gs") do set "TOOLDIR=%%~fI"
-if not exist "%TOOLDIR%\gswin64c.exe" set "TOOLDIR=E:\ffmpeg-gs"
 set "GS=%TOOLDIR%\gswin64c.exe"
 set "FF=%TOOLDIR%\ffmpeg.exe"
 
 if "%~1"=="" (
     echo 请把 PDF 文件拖到本文件上使用。
     pause
-    exit /b
+    exit /b 1
 )
 
 if not exist "%GS%" (
     echo 找不到 Ghostscript：%GS%
     pause
-    exit /b
+    exit /b 1
 )
 
 if not exist "%FF%" (
     echo 找不到 FFmpeg：%FF%
     pause
-    exit /b
+    exit /b 1
 )
 
 rem ========== 检查路径和文件名是否含危险字符 ==========
@@ -45,7 +44,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
     echo "%%~fA" | findstr /c:"!" >nul
@@ -66,7 +65,7 @@ for %%A in (%*) do (
         echo 如需强制跳过检查并继续，请输入 000 后按回车
         echo 直接按回车将退出程序
         set /p "BYPASS=请输入: "
-        call :CheckBypass || exit /b
+        call :CheckBypass || exit /b 1
         goto bypass_check
     )
 )
@@ -75,6 +74,7 @@ goto after_bypass
 echo.
 echo 已选择跳过检查，继续执行（若转换失败请改名后重试）...
 :after_bypass
+set "SCRIPT_FAILED=0"
 setlocal enabledelayedexpansion
 rem ==============================================
 
@@ -114,8 +114,7 @@ rem ===== 第一步：用 10 DPI 探测页数（最多 51 页）=====
 if errorlevel 1 (
     echo   [失败] !CURNAME!
     rmdir /s /q "!TMPDIR!" 2>nul
-    endlocal
-    endlocal
+    endlocal & endlocal & set "SCRIPT_FAILED=1"
     shift
     goto loop
 )
@@ -127,8 +126,7 @@ for %%F in ("!TMPDIR!\page-*.png") do set /a COUNT+=1
 if !COUNT!==0 (
     echo   [失败] !CURNAME!
     rmdir /s /q "!TMPDIR!" 2>nul
-    endlocal
-    endlocal
+    endlocal & endlocal & set "SCRIPT_FAILED=1"
     shift
     goto loop
 )
@@ -156,8 +154,7 @@ mkdir "!TMPDIR!" 2>nul
 if errorlevel 1 (
     echo   [失败] !CURNAME!
     rmdir /s /q "!TMPDIR!" 2>nul
-    endlocal
-    endlocal
+    endlocal & endlocal & set "SCRIPT_FAILED=1"
     shift
     goto loop
 )
@@ -174,8 +171,7 @@ for %%F in ("!TMPDIR!\page-*.png") do (
 if !MAXW!==0 (
     echo   [失败] !CURNAME!
     rmdir /s /q "!TMPDIR!" 2>nul
-    endlocal
-    endlocal
+    endlocal & endlocal & set "SCRIPT_FAILED=1"
     shift
     goto loop
 )
@@ -202,26 +198,44 @@ set "FILTER=!FILTER!!STACK!vstack=inputs=!COUNT!"
 rem ===== 第七步：生成随机字母，拼接成长图 =====
 for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$r=New-Object Random; -join ([char]$r.Next(97,123),[char]$r.Next(97,123),[char]$r.Next(97,123))"`) do set "RND=%%R"
 set "OUT=!DESKTOP!\长图!COUNT!页 dpi!DPI! !TODAY! !RND!.png"
-
-"!FF!" -y !INPUTS! -filter_complex "!FILTER!" -frames:v 1 -update 1 "!OUT!"
-
-if not exist "!OUT!" (
-    echo   [失败] !CURNAME!
-) else (
+set "TMPOUT=!DESKTOP!\长图任务_!RANDOM!!RANDOM!.tmp.png"
+set "HAS_FAIL=0"
+"!FF!" -y !INPUTS! -filter_complex "!FILTER!" -frames:v 1 -update 1 "!TMPOUT!"
+set "FFRC=!ERRORLEVEL!"
+set "TMPSZ=0"
+if exist "!TMPOUT!" for %%F in ("!TMPOUT!") do set "TMPSZ=%%~zF"
+set "ITEM_OK=0"
+if "!FFRC!"=="0" if not "!TMPSZ!"=="0" set "ITEM_OK=1"
+if "!ITEM_OK!"=="1" (
+    move /y "!TMPOUT!" "!OUT!" >nul
+    if errorlevel 1 set "ITEM_OK=0"
+)
+if "!ITEM_OK!"=="1" (
     echo   [成功] !CURNAME!
+) else (
+    if exist "!TMPOUT!" del /f /q "!TMPOUT!" 2>nul
+    echo   [失败] !CURNAME!
+    set "HAS_FAIL=1"
 )
 
 rmdir /s /q "!TMPDIR!" 2>nul
-endlocal
-endlocal
+endlocal & set "HAS_FAIL=%HAS_FAIL%"
+if "%HAS_FAIL%"=="1" set "SCRIPT_FAILED=1"
+endlocal & set "SCRIPT_FAILED=%SCRIPT_FAILED%"
 shift
 goto loop
 
 :done
-echo.
-echo 全部完成！
+if "!SCRIPT_FAILED!"=="1" (
+    echo.
+    echo 部分文件处理失败！
+) else (
+    echo.
+    echo 全部完成！
+)
 pause
-exit /b
+if "!SCRIPT_FAILED!"=="1" exit /b 1
+exit /b 0
 
 :CheckBypass
 if "%BYPASS%"=="000" exit /b 0

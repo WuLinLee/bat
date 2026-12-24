@@ -33,4 +33,4 @@ The checker verifies that every required file exists and is non-empty. It delibe
 - FFmpeg Windows executables are provided by third-party build providers linked from the [official FFmpeg download page](https://ffmpeg.org/download.html).
 - Ghostscript is available from [Ghostscript's official releases page](https://ghostscript.com/releases). Review its license before redistributing it.
 - Some builds of FFmpeg or other tools can be too large for a normal GitHub repository file. Consider Git LFS or a versioned GitHub Release for large binary assets, after checking the applicable licensing terms.
-- The scripts are being updated to resolve tools from this repository's `ffmpeg-gs` directory first; some retain `E:\ffmpeg-gs` as a compatibility fallback. Keep this folder beside the repository's `bat` directory after extraction.
+- The scripts resolve tools from this repository's `ffmpeg-gs` directory. Keep this folder beside the repository's `bat` directory after extraction.

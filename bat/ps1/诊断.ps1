@@ -25,7 +25,6 @@ try {
 }
 
 $dll = Join-Path $PSScriptRoot '..\..\ffmpeg-gs\TagLibSharp.dll'
-if (-not (Test-Path -LiteralPath $dll)) { $dll = 'E:\ffmpeg-gs\TagLibSharp.dll' }
 Add-Type -Path $dll -ErrorAction Stop
 
 if (-not $Paths -or $Paths.Count -eq 0) {

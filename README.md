@@ -34,7 +34,7 @@ git clone https://github.com/WuLinLee/bat.git
 
 ### 2. 保持仓库目录结构
 
-下载 ZIP 并解压后，保持仓库根目录下的 `bat` 与 `ffmpeg-gs` 文件夹在一起，不需要把依赖手动复制到 E 盘，也不要重命名文件夹。脚本会优先从仓库相对路径寻找 FFmpeg、Ghostscript、img2pdf、pikepdf-tools 和 TagLibSharp；为兼容旧配置，部分脚本仍保留 `E:\\ffmpeg-gs\\` 备用路径。
+下载 ZIP 并解压后，保持仓库根目录下的 `bat` 与 `ffmpeg-gs` 文件夹在一起，不需要把依赖手动复制到 E 盘，也不要重命名文件夹。脚本会从仓库相对路径寻找 FFmpeg、Ghostscript、img2pdf、pikepdf-tools 和 TagLibSharp。
 
 目录结构应类似这样：
 
@@ -72,7 +72,7 @@ bat/
 | PDF 合并 / 拆分 | 仓库内自包含的 `pikepdf-tools.exe`；无需另装 Python 或 `pikepdf` |
 | PDF 转 PNG | 仓库内的 `gswin64c.exe` 与 `pikepdf-tools.exe`；无需另装 Python 或 `pikepdf` |
 | PDF 转长图 | 仓库内的 `gswin64c.exe` 与 `ffmpeg.exe` |
-| Word 转 PDF | 已安装的桌面版 Microsoft Word；依赖 Word COM 自动化 |
+| Word 转 PDF | 已安装的桌面版 Microsoft Word 与 PowerShell 7（`pwsh`）；依赖 Word COM 自动化 |
 | 音乐标签读取 / 歌词诊断 | 仓库内的 `TagLibSharp.dll` |
 | 目录树生成、网络共享检查 | Windows PowerShell；网络共享检查涉及系统级信息，建议使用其 VBS 启动器按提示授权 |
 | 局域网 IP 扫描 | 与 `局域网IP扫描.bat` 同目录的 `tcping.exe` |
@@ -141,7 +141,7 @@ bat/
 
 **输出文件已经存在？**
 
-不同脚本的处理策略不同：有的会询问覆盖，有的会跳过或使用带日期时间的文件名。开始转换前，请确认目标文件没有需要保留的旧结果。尤其是视频转码脚本，当前实现可能删除同名的旧 `-转码` 输出文件后再生成新文件；重要文件请提前备份。
+不同脚本的处理策略不同：有的会询问覆盖，有的会跳过或使用带日期时间的文件名。音视频转码会先写临时输出，只有转换成功且结果非空时才替换正式文件；转换失败时保留已有的正式输出并清理临时文件。开始转换前，仍请确认目标文件没有需要保留的旧结果；重要文件请提前备份。
 
 ## 安全与许可
 
